@@ -20,7 +20,7 @@ Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebV
 - **Zero-Focus Overlay**: Stays always-on-top without stealing keyboard focus (`WS_EX_NOACTIVATE`), with manual click-through lock (`Ctrl+Alt+L`), system tray menu, multi-monitor & per-monitor DPI support, and optional start with Windows.
 - **Multi-Source Lyrics**: Works out of the box with **AMLL TTML DB**, **LRCLIB**, **NetEase**, and **Kugou** — or pairs with an optional **Spicetify** bridge.
 
-> **Fullscreen Note:** Spotybuds stays visible over Borderless Fullscreen apps and games. Exclusive Fullscreen games draw directly to the display and are unsupported — switch games to **Borderless Fullscreen** to keep the island visible.
+> **Fullscreen Note:** Auri stays visible over Borderless Fullscreen apps and games. Exclusive Fullscreen games draw directly to the display and are unsupported — switch games to **Borderless Fullscreen** to keep the island visible.
 
 ---
 
@@ -34,13 +34,13 @@ No Spotify mods or login required.
 2. Launch **Auri** — it sits quietly at the top of your screen and in the Windows system tray.
 3. Play a song in **Spotify** (or enable **Any media player** in **Settings → Source**).
 
-Spotybuds automatically reads playback via Windows SMTC and fetches synced karaoke lyrics from AMLL TTML DB, LRCLIB, NetEase, and Kugou.
+Auri automatically reads playback via Windows SMTC and fetches synced karaoke lyrics from AMLL TTML DB, LRCLIB, NetEase, and Kugou.
 
 ---
 
 ### Option 2: With Spicetify (Optional Bridge)
 
-If you use **Spicetify** (with Spotify lyrics or Spicy Lyrics), you can install the lightweight bridge extension so Spotybuds receives live lyrics and exact playback timing directly from Spotify.
+If you use **Spicetify** (with Spotify lyrics or Spicy Lyrics), you can install the lightweight bridge extension so Auri receives live lyrics and exact playback timing directly from Spotify.
 
 1. Copy [`spicetify/auri.js`](spicetify/auri.js) into your Spicetify extensions folder:
    ```powershell
@@ -61,7 +61,7 @@ If you use **Spicetify** (with Spotify lyrics or Spicy Lyrics), you can install 
 
 ```powershell
 git clone <your-repo-url>
-cd Spotybuds
+cd auri
 cargo build --release
 ```
 
@@ -79,6 +79,6 @@ cargo test
 - **Hover or click pill**: Expand / collapse the island (configurable in **Settings → Behavior**).
 - **`Ctrl + Alt + L`**: Toggle click-through lock (**Locked** / **Clickable**), persisted across restarts.
 - **`文` / `A` / `文A` button**: Cycle **Original**, **Romaji only**, and **Both**.
-- **System tray icon**: Open **Settings**, toggle **Click-through**, or **Quit Spotybuds**.
+- **System tray icon**: Open **Settings**, toggle **Click-through**, or **Quit Auri**.
 - **Settings file**: Saved automatically to `%APPDATA%\Auri\settings.json`.
 - **Error log**: Written to `%APPDATA%\Auri\auri.log`.
