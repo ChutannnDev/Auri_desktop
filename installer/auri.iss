@@ -3,7 +3,7 @@
 ; Then compile with Inno Setup Compiler (ISCC.exe): iscc installer\auri.iss
 
 #define MyAppName "Auri"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "1.0.0"
 #define MyAppExeName "auri.exe"
 #define MyAppDescription "Live lyrics and real-time subtitles, docked to your desktop."
 
