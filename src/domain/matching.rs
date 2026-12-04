@@ -119,11 +119,23 @@ pub fn drop_other_versions(title: &str, mut records: Vec<LyricsRecord>) -> Vec<L
             .is_none_or(|name| same_version(title, name))
     });
     let languages: Vec<_> = records.iter().map(sung_language).collect();
+    // Only an upload under exactly this title has a say: "Song (AI)" is a cover.
+    let wanted_name = normalize(strip_feat_suffix(title));
+    let exact: Vec<bool> = records
+        .iter()
+        .map(|r| {
+            r.track_name
+                .as_deref()
+                .is_none_or(|name| normalize(strip_feat_suffix(name)) == wanted_name)
+        })
+        .collect();
     let sources = |language| {
         let mut found: Vec<LyricsSource> = records
             .iter()
             .zip(&languages)
-            .filter(|(_, l)| **l == Some(language))
+            .zip(&exact)
+            .filter(|((_, l), exact)| **exact && **l == Some(language))
+            .map(|(pair, _)| pair)
             .map(|(r, _)| r.source)
             .collect();
         found.sort();
@@ -139,10 +151,11 @@ pub fn drop_other_versions(title: &str, mut records: Vec<LyricsRecord>) -> Vec<L
     let wrong = |language: SongLanguage| match wanted {
         // The title says which language; only enforce it when some source has it.
         Some(wanted) => language != wanted && sources(wanted) > 0,
-        // An original: Japanese releases lose a tie against Korean, Chinese words are often
-        // translations and lose to a Korean or Japanese majority.
+        // An original: Korean and Japanese go by majority and Korean wins a tie. Chinese words
+        // are often translations and lose to a Korean or Japanese majority.
         None => match language {
             SongLanguage::Ja => ko > 0 && ko >= ja,
+            SongLanguage::Ko => ja > ko,
             SongLanguage::Zh => ko.max(ja) > zh,
             _ => false,
         },
@@ -583,6 +596,19 @@ mod tests {
         let kept = drop_other_versions("RUDE! (Japanese Ver.)", found());
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().all(|r| r.source != LyricsSource::Lrclib));
+
+        // A Japanese original: one source with the Korean release's words under the plain
+        // name is outvoted.
+        let japanese_original = vec![
+            record(LyricsSource::Kugou, Some("Song"), "밤"),
+            // A cover under a decorated title has no say.
+            record(LyricsSource::Netease, Some("Song (AI)"), "밤"),
+            record(LyricsSource::Netease, Some("Song"), "あ"),
+            record(LyricsSource::Lrclib, Some("Song"), "あ"),
+        ];
+        let kept = drop_other_versions("Song", japanese_original);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|r| r.source != LyricsSource::Kugou));
 
         // A song that only exists in Japanese keeps its lyrics.
         let only = vec![record(LyricsSource::Kugou, None, "あ")];
