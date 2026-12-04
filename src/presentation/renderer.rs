@@ -1,0 +1,2714 @@
+use crate::domain::lrc::{
+    find_active_line_index, format_time, interlude_line,
+    karaoke_progress,
+};
+use crate::domain::{
+    AccentMode, AppSettings, BgEffect, KaraokeEffect, LyricLine, LyricWord, MediaState, PillStyle,
+    PlayerLayout, RomajiMode, TrackLyrics,
+};
+use windows::core::PCWSTR;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1Layer,
+    ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+};
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAction {
+    Prev,
+    TogglePlay,
+    Next,
+    CycleRomaji,
+    TogglePin,
+    OpenSettings,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitRegion {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub action: UiAction,
+}
+
+impl HitRegion {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+pub struct RenderSnapshot<'a> {
+    pub media: Option<&'a MediaState>,
+    pub lyrics: &'a TrackLyrics,
+    pub loading_lyrics: bool,
+    pub display_ms: i64,
+    pub settings: &'a AppSettings,
+    pub is_expanded: bool,
+    pub morph_t: f32,
+    pub cur_w_px: i32,
+    pub cur_h_px: i32,
+    pub cur_radius_px: f32,
+    pub scale: f32,
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub lyric_slide_px: f32,
+    pub hovered_action: Option<UiAction>,
+    pub anim_time_sec: f32,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+pub fn make_text_format(
+    dw: &IDWriteFactory,
+    size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    valign: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+    wrap: bool,
+) -> windows::core::Result<IDWriteTextFormat> {
+    unsafe {
+        let font = wide("Segoe UI");
+        let locale = wide("en-US");
+        let fmt = dw.CreateTextFormat(
+            PCWSTR(font.as_ptr()),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            PCWSTR(locale.as_ptr()),
+        )?;
+        fmt.SetTextAlignment(align)?;
+        fmt.SetParagraphAlignment(valign)?;
+        fmt.SetWordWrapping(if wrap {
+            DWRITE_WORD_WRAPPING_WRAP
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        })?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let _ = fmt.SetTrimming(&trimming, None);
+        Ok(fmt)
+    }
+}
+
+/// Smallest share of its normal size a long lyric is shrunk to.
+const MIN_FIT_SCALE: f32 = 0.55;
+
+/// A lyric must be readable in full, so shrink it until nothing is wrapped out of or trimmed
+/// off its box.
+fn fit_layout(
+    layout: &IDWriteTextLayout,
+    fmt: &IDWriteTextFormat,
+    utf16_len: u32,
+    max_w: f32,
+    max_h: f32,
+) {
+    unsafe {
+        let base = fmt.GetFontSize();
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: utf16_len,
+        };
+        let mut size = base;
+        while size > base * MIN_FIT_SCALE {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let mut lines = [DWRITE_LINE_METRICS::default(); 8];
+            let mut count = 0u32;
+            // `GetLineMetrics` fails when there are more lines than `lines`: too tall anyway.
+            let fits = layout.GetMetrics(&mut metrics).is_ok()
+                && metrics.width <= max_w + 0.5
+                && metrics.height <= max_h + 0.5
+                && layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok()
+                && lines.iter().take(count as usize).all(|l| !l.isTrimmed.as_bool());
+            if fits {
+                break;
+            }
+            size = (size * 0.94).max(base * MIN_FIT_SCALE);
+            let _ = layout.SetFontSize(size, range);
+        }
+    }
+}
+
+/// `(text, box width, box height, font size)` a cached layout was built for.
+type LayoutKey = (String, i32, i32, u32);
+
+pub struct IslandRenderer {
+    d2d_factory: ID2D1Factory,
+    dwrite_factory: IDWriteFactory,
+    dc_rt: ID2D1DCRenderTarget,
+    solid_brush: ID2D1SolidColorBrush,
+    layer: ID2D1Layer,
+    cached_scale: f32,
+    cached_font_px: u32,
+    fmt_idle: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_artist: IDWriteTextFormat,
+    fmt_pill_lyric: IDWriteTextFormat,
+    fmt_pill_romaji: IDWriteTextFormat,
+    fmt_card_active: IDWriteTextFormat,
+    fmt_card_dim: IDWriteTextFormat,
+    fmt_card_romaji: IDWriteTextFormat,
+    fmt_time_left: IDWriteTextFormat,
+    fmt_time_right: IDWriteTextFormat,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    cap_w: i32,
+    cap_h: i32,
+    cached_art_ptr: usize,
+    cached_art_bmp: Option<ID2D1Bitmap>,
+    cached_bg_bmp: Option<ID2D1Bitmap>,
+    cached_karaoke_key: LayoutKey,
+    cached_karaoke_layout: Option<IDWriteTextLayout>,
+    cached_romaji_key: LayoutKey,
+    cached_romaji_layout: Option<IDWriteTextLayout>,
+    cached_backing_key: LayoutKey,
+    cached_backing_layout: Option<IDWriteTextLayout>,
+}
+
+impl IslandRenderer {
+    pub fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let d2d_factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                ..Default::default()
+            };
+            let dc_rt = d2d_factory.CreateDCRenderTarget(&rt_props)?;
+            let solid_brush = dc_rt.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
+            let layer = dc_rt.CreateLayer(None)?;
+
+            let s = 1.0f32;
+            let font_px = 16u32;
+            let fmt_idle = make_text_format(
+                &dwrite_factory,
+                12.0 * s,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let fmt_title = make_text_format(
+                &dwrite_factory,
+                15.0 * s,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let fmt_artist = make_text_format(
+                &dwrite_factory,
+                12.0 * s,
+                DWRITE_FONT_WEIGHT_REGULAR,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let fmt_pill_lyric = make_text_format(
+                &dwrite_factory,
+                13.0 * s,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let fmt_pill_romaji = make_text_format(
+                &dwrite_factory,
+                10.5 * s,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let fmt_card_active = make_text_format(
+                &dwrite_factory,
+                font_px as f32 * s,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true,
+            )?;
+            let fmt_card_dim = make_text_format(
+                &dwrite_factory,
+                (font_px as f32 - 2.0) * s,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true,
+            )?;
+            let fmt_card_romaji = make_text_format(
+                &dwrite_factory,
+                (font_px as f32 - 4.0).max(10.5) * s,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true,
+            )?;
+            let fmt_time_left = make_text_format(
+                &dwrite_factory,
+                11.5 * s,
+                DWRITE_FONT_WEIGHT_REGULAR,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let fmt_time_right = make_text_format(
+                &dwrite_factory,
+                11.5 * s,
+                DWRITE_FONT_WEIGHT_REGULAR,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+
+            let mut renderer = Self {
+                d2d_factory,
+                dwrite_factory,
+                dc_rt,
+                solid_brush,
+                layer,
+                cached_scale: s,
+                cached_font_px: font_px,
+                fmt_idle,
+                fmt_title,
+                fmt_artist,
+                fmt_pill_lyric,
+                fmt_pill_romaji,
+                fmt_card_active,
+                fmt_card_dim,
+                fmt_card_romaji,
+                fmt_time_left,
+                fmt_time_right,
+                mem_dc: HDC::default(),
+                bitmap: HBITMAP::default(),
+                old_obj: HGDIOBJ::default(),
+                cap_w: 0,
+                cap_h: 0,
+                cached_art_ptr: 0,
+                cached_art_bmp: None,
+                cached_bg_bmp: None,
+                cached_karaoke_key: Default::default(),
+                cached_karaoke_layout: None,
+                cached_romaji_key: Default::default(),
+                cached_romaji_layout: None,
+                cached_backing_key: Default::default(),
+                cached_backing_layout: None,
+            };
+
+            // Warm up DIB surface (max expanded bounds at 1.3x) and Direct2D shader pipeline
+            renderer.ensure_surface_capacity(820, 260);
+            renderer.warm_up_pipeline();
+            Ok(renderer)
+        }
+    }
+
+    fn warm_up_pipeline(&mut self) {
+        if self.mem_dc.is_invalid() {
+            return;
+        }
+        unsafe {
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            };
+            if self.dc_rt.BindDC(self.mem_dc, &rc).is_ok() {
+                self.dc_rt.BeginDraw();
+                self.dc_rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                let _ = self.dc_rt.EndDraw(None, None);
+            }
+        }
+    }
+
+    fn sync_formats(&mut self, scale: f32, font_px: u32) {
+        if (self.cached_scale - scale).abs() < 0.01 && self.cached_font_px == font_px {
+            return;
+        }
+        self.cached_scale = scale;
+        self.cached_font_px = font_px;
+        self.cached_karaoke_layout = None;
+        self.cached_romaji_layout = None;
+        self.cached_backing_layout = None;
+
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            12.0 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_idle = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            15.0 * scale,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_title = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            12.0 * scale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_artist = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            13.0 * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_pill_lyric = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            10.5 * scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_pill_romaji = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            font_px as f32 * scale,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        ) {
+            self.fmt_card_active = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            (font_px as f32 - 2.0) * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        ) {
+            self.fmt_card_dim = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            (font_px as f32 - 4.0).max(10.5) * scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        ) {
+            self.fmt_card_romaji = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            11.5 * scale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_time_left = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
+            11.5 * scale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_time_right = f;
+        }
+    }
+
+    fn ensure_surface_capacity(&mut self, need_w: i32, need_h: i32) {
+        if need_w <= self.cap_w && need_h <= self.cap_h && !self.mem_dc.is_invalid() {
+            return;
+        }
+        let alloc_w = need_w.max(self.cap_w).max(64);
+        let alloc_h = need_h.max(self.cap_h).max(64);
+        unsafe {
+            self.release_surface();
+            let dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: alloc_w,
+                    biHeight: -alloc_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            if let Ok(hbmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let old = SelectObject(dc, hbmp);
+                self.mem_dc = dc;
+                self.bitmap = hbmp;
+                self.old_obj = old;
+                self.cap_w = alloc_w;
+                self.cap_h = alloc_h;
+            } else {
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
+
+    fn release_surface(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap);
+                }
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+                self.bitmap = HBITMAP::default();
+                self.old_obj = HGDIOBJ::default();
+                self.cap_w = 0;
+                self.cap_h = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn set_brush(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
+        unsafe {
+            self.solid_brush.SetColor(&c);
+        }
+        &self.solid_brush
+    }
+
+    fn sync_album_art_bitmap(&mut self, media: Option<&MediaState>) {
+        let Some(m) = media else {
+            self.cached_art_ptr = 0;
+            self.cached_art_bmp = None;
+            self.cached_bg_bmp = None;
+            return;
+        };
+        let art_ptr = m
+            .album_art
+            .as_ref()
+            .map(|a| std::sync::Arc::as_ptr(a) as usize)
+            .unwrap_or(0);
+        if self.cached_art_ptr == art_ptr && self.cached_art_bmp.is_some() == (art_ptr != 0) {
+            return;
+        }
+        self.cached_art_ptr = art_ptr;
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        self.cached_art_bmp = m.album_art.as_ref().and_then(|art| unsafe {
+            self.dc_rt
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: art.width,
+                        height: art.height,
+                    },
+                    Some(art.bgra_premul.as_ptr() as *const std::ffi::c_void),
+                    art.width * 4,
+                    &props,
+                )
+                .ok()
+        });
+        self.cached_bg_bmp = m.album_art.as_ref().and_then(|art| {
+            if art.bg_blur_bgra.is_empty() {
+                return None;
+            }
+            unsafe {
+                self.dc_rt
+                    .CreateBitmap(
+                        D2D_SIZE_U {
+                            width: art.bg_blur_w,
+                            height: art.bg_blur_h,
+                        },
+                        Some(art.bg_blur_bgra.as_ptr() as *const std::ffi::c_void),
+                        art.bg_blur_w * 4,
+                        &props,
+                    )
+                    .ok()
+            }
+        });
+    }
+
+    fn get_or_build_layout(
+        dw: &IDWriteFactory,
+        cache_key: &mut LayoutKey,
+        cache_slot: &mut Option<IDWriteTextLayout>,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+        font_key: u32,
+    ) -> Option<IDWriteTextLayout> {
+        let w_key = max_w.round() as i32;
+        let h_key = max_h.round() as i32;
+        if cache_slot.is_some()
+            && cache_key.0 == text
+            && cache_key.1 == w_key
+            && cache_key.2 == h_key
+            && cache_key.3 == font_key
+        {
+            return cache_slot.clone();
+        }
+        let wtext: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe { dw.CreateTextLayout(&wtext, fmt, max_w.max(1.0), max_h.max(1.0)) }.ok()?;
+        fit_layout(&layout, fmt, wtext.len() as u32, max_w, max_h);
+        *cache_key = (text.to_string(), w_key, h_key, font_key);
+        *cache_slot = Some(layout.clone());
+        Some(layout)
+    }
+
+    fn draw_karaoke_layout(
+        &self,
+        layout: &IDWriteTextLayout,
+        words: &[LyricWord],
+        effective_ms: i64,
+        rect: D2D_RECT_F,
+        lit_color: D2D1_COLOR_F,
+        dim_color: D2D1_COLOR_F,
+        effect: KaraokeEffect,
+        scale: f32,
+    ) {
+        unsafe {
+            let origin = D2D_POINT_2F {
+                x: rect.left,
+                y: rect.top,
+            };
+
+            // Nothing to sweep (no timed words): light the whole line.
+            if effect == KaraokeEffect::Fade || words.is_empty() {
+                self.dc_rt.DrawTextLayout(
+                    origin,
+                    layout,
+                    self.set_brush(lit_color),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+                return;
+            }
+
+            self.dc_rt.DrawTextLayout(
+                origin,
+                layout,
+                self.set_brush(dim_color),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+
+            let draw_lit = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, lift_px: f32| {
+                let draw_pt = D2D_POINT_2F {
+                    x: pt.x,
+                    y: pt.y - lift_px,
+                };
+                if effect == KaraokeEffect::Glow && glow_alpha > 0.01 {
+                    let glow_col = rgba(lit_color.r, lit_color.g, lit_color.b, glow_alpha);
+                    let d = 1.1 * scale;
+                    for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
+                        this.dc_rt.DrawTextLayout(
+                            D2D_POINT_2F {
+                                x: draw_pt.x + dx,
+                                y: draw_pt.y + dy,
+                            },
+                            layout,
+                            this.set_brush(glow_col),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+                this.dc_rt.DrawTextLayout(
+                    draw_pt,
+                    layout,
+                    this.set_brush(lit_color),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            };
+
+            if let Some((u16_start, u16_len, raw_frac)) = karaoke_progress(words, effective_ms) {
+                let frac = raw_frac.clamp(0.0, 1.0);
+                // Linear fill: the lit edge sits exactly where the singer is, never ahead or behind
+                let eased = frac;
+                // Spicy Lyrics emphasis: notes held 1s..2s ramp up to a stronger lift and glow.
+                let held_ms = words
+                    .iter()
+                    .find(|w| w.utf16_start == u16_start)
+                    .map_or(0, |w| w.end_ms - w.start_ms);
+                let emphasis = ((held_ms - 1000) as f32 / 1000.0).clamp(0.0, 1.0);
+                // Apple Music / Spicy Lyrics per-word bell-curve pop
+                let word_lift = if effect == KaraokeEffect::Glow {
+                    (2.2 + 1.4 * emphasis) * scale * (frac * std::f32::consts::PI).sin()
+                } else {
+                    0.0
+                };
+
+                let mut x0 = 0.0f32;
+                let mut y0 = 0.0f32;
+                let mut m0 = DWRITE_HIT_TEST_METRICS::default();
+                let mut x1 = 0.0f32;
+                let mut y1 = 0.0f32;
+                let mut m1 = DWRITE_HIT_TEST_METRICS::default();
+
+                let end_pos = u16_start.saturating_add(u16_len);
+                let ok0 = layout
+                    .HitTestTextPosition(u16_start, false, &mut x0, &mut y0, &mut m0)
+                    .is_ok();
+                // Trailing edge of the word's last character: asking for the position after it
+                // lands on the next visual line when the text wraps, which made the sweep jump.
+                let ok1 = layout
+                    .HitTestTextPosition(
+                        end_pos.saturating_sub(1).max(u16_start),
+                        u16_len > 0,
+                        &mut x1,
+                        &mut y1,
+                        &mut m1,
+                    )
+                    .is_ok();
+
+                if ok0 && ok1 {
+                    let clip_bottom = rect.bottom;
+                    if m0.top > 1.0 {
+                        let upper_clip = D2D_RECT_F {
+                            left: rect.left,
+                            top: rect.top,
+                            right: rect.right,
+                            bottom: (rect.top + m0.top).min(clip_bottom),
+                        };
+                        self.dc_rt
+                            .PushAxisAlignedClip(&upper_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        draw_lit(self, origin, 0.08, 0.0);
+                        self.dc_rt.PopAxisAlignedClip();
+                    }
+
+                    let word_left = (rect.left + x0).clamp(rect.left, rect.right);
+                    let line_right = if (m1.top - m0.top).abs() < 2.0 {
+                        rect.left + x0 + (x1 - x0) * eased
+                    } else {
+                        rect.left + x0 + m0.width * eased
+                    };
+
+                    // 1. Already-sung words on the current line (settled, crisp)
+                    if word_left > rect.left + 0.5 {
+                        let prefix_clip = D2D_RECT_F {
+                            left: rect.left,
+                            top: (rect.top + m0.top - 2.0 * scale).max(rect.top - 2.0 * scale),
+                            right: word_left,
+                            bottom: (rect.top + m0.top + m0.height + 2.0).min(clip_bottom),
+                        };
+                        self.dc_rt
+                            .PushAxisAlignedClip(&prefix_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        draw_lit(self, origin, 0.09, 0.0);
+                        self.dc_rt.PopAxisAlignedClip();
+                    }
+
+                    // 2. Currently singing word (bell-curve spring lift + soft luminous halo)
+                    if line_right > word_left {
+                        let active_clip = D2D_RECT_F {
+                            left: word_left,
+                            top: (rect.top + m0.top - 4.0 * scale).max(rect.top - 4.0 * scale),
+                            right: line_right.min(rect.right),
+                            bottom: (rect.top + m0.top + m0.height + 2.0).min(clip_bottom),
+                        };
+                        self.dc_rt
+                            .PushAxisAlignedClip(&active_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        draw_lit(self, origin, 0.18 + 0.16 * emphasis, word_lift);
+                        self.dc_rt.PopAxisAlignedClip();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Backing vocals: their own smaller, quieter row with their own sweep.
+    fn draw_backing_vocal(
+        &mut self,
+        line: &LyricLine,
+        effective_ms: i64,
+        rect: D2D_RECT_F,
+        fmt: &IDWriteTextFormat,
+        settings: &AppSettings,
+        s: f32,
+    ) {
+        let (text, words) = match &line.romanized_text {
+            Some(rom) if settings.romaji_mode == RomajiMode::Romaji => {
+                (rom.as_str(), line.romanized_words.as_slice())
+            }
+            _ => (line.text.as_str(), line.words.as_slice()),
+        };
+        if let Some(layout) = Self::get_or_build_layout(
+            &self.dwrite_factory,
+            &mut self.cached_backing_key,
+            &mut self.cached_backing_layout,
+            text,
+            fmt,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            settings.lyrics_font_px,
+        ) {
+            self.draw_karaoke_layout(
+                &layout,
+                words,
+                effective_ms,
+                rect,
+                rgba(1.0, 1.0, 1.0, 0.72),
+                rgba(1.0, 1.0, 1.0, 0.30),
+                settings.karaoke_effect,
+                s,
+            );
+        }
+    }
+
+    fn draw_bg_effect(
+        &self,
+        bounds: D2D_RECT_F,
+        clip_geo: &ID2D1Geometry,
+        effect: BgEffect,
+        accent: D2D1_COLOR_F,
+        palette: [(f32, f32, f32); 4],
+        opacity: f32,
+        t: f32,
+    ) {
+        if effect == BgEffect::Solid {
+            return;
+        }
+        unsafe {
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: bounds,
+                geometricMask: std::mem::ManuallyDrop::new(Some(clip_geo.clone())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                ..Default::default()
+            };
+            self.dc_rt.PushLayer(&params, &self.layer);
+            std::mem::ManuallyDrop::into_inner(params.geometricMask);
+
+            let w = (bounds.right - bounds.left).max(1.0);
+            let h = (bounds.bottom - bounds.top).max(1.0);
+
+            match effect {
+                BgEffect::Solid => {}
+                BgEffect::Ambient => {
+                    let stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba(accent.r, accent.g, accent.b, 0.0),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.52,
+                            color: rgba(accent.r, accent.g, accent.b, 0.08 * opacity),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba(accent.r, accent.g, accent.b, 0.44 * opacity),
+                        },
+                    ];
+                    if let Ok(stop_col) = self.dc_rt.CreateGradientStopCollection(
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) {
+                        let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: D2D_POINT_2F {
+                                x: bounds.left,
+                                y: bounds.top,
+                            },
+                            endPoint: D2D_POINT_2F {
+                                x: bounds.left,
+                                y: bounds.bottom,
+                            },
+                        };
+                        if let Ok(grad) =
+                            self.dc_rt.CreateLinearGradientBrush(&lprops, None, &stop_col)
+                        {
+                            self.dc_rt.FillRectangle(&bounds, &grad);
+                        }
+                    }
+                }
+                BgEffect::AlbumMesh => {
+                    if let Some(bg_bmp) = &self.cached_bg_bmp {
+                        self.dc_rt.DrawBitmap(
+                            bg_bmp,
+                            Some(&bounds),
+                            0.94 * opacity,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                        self.dc_rt.FillRectangle(
+                            &bounds,
+                            self.set_brush(rgba(0.02, 0.02, 0.04, 0.30 * opacity)),
+                        );
+                    } else {
+                        let (br, bg, bb) = palette[2];
+                        self.dc_rt.FillRectangle(
+                            &bounds,
+                            self.set_brush(rgba(br * 0.45, bg * 0.45, bb * 0.52, 0.94 * opacity)),
+                        );
+                    }
+                }
+                BgEffect::Animated => {
+                    if let Some(bg_bmp) = &self.cached_bg_bmp {
+                        let rot_around = |angle: f32, cx: f32, cy: f32| -> Matrix3x2 {
+                            let (sin_a, cos_a) = angle.sin_cos();
+                            Matrix3x2 {
+                                M11: cos_a,
+                                M12: sin_a,
+                                M21: -sin_a,
+                                M22: cos_a,
+                                M31: cx - cx * cos_a + cy * sin_a,
+                                M32: cy - cx * sin_a - cy * cos_a,
+                            }
+                        };
+
+                        let cx = (bounds.left + bounds.right) * 0.5;
+                        let cy = (bounds.top + bounds.bottom) * 0.5;
+                        let diag = w.hypot(h);
+
+                        // 2 visibly rotating & counter-rotating blurred album-cover layers
+                        let layers = [
+                            (
+                                cx + w * 0.14 * (t * 0.65).sin(),
+                                cy + h * 0.18 * (t * 0.52).cos(),
+                                diag * 1.12,
+                                t * 0.55,
+                                0.96 * opacity,
+                            ),
+                            (
+                                cx - w * 0.20 * (t * 0.78 + 1.4).cos(),
+                                cy + h * 0.22 * (t * 0.61 + 0.7).sin(),
+                                diag * 1.05,
+                                -t * 0.78 + 1.8,
+                                0.58 * opacity,
+                            ),
+                        ];
+
+                        for (lx, ly, sz, angle, alpha) in layers {
+                            let half = sz * 0.5;
+                            let dst = D2D_RECT_F {
+                                left: lx - half,
+                                top: ly - half,
+                                right: lx + half,
+                                bottom: ly + half,
+                            };
+                            let mat = rot_around(angle, lx, ly);
+                            self.dc_rt.SetTransform(&mat);
+                            self.dc_rt.DrawBitmap(
+                                bg_bmp,
+                                Some(&dst),
+                                alpha,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                        self.dc_rt.SetTransform(&Matrix3x2::identity());
+                    } else {
+                        let (br, bg, bb) = palette[2];
+                        self.dc_rt.FillRectangle(
+                            &bounds,
+                            self.set_brush(rgba(br * 0.34, bg * 0.34, bb * 0.42, 0.96 * opacity)),
+                        );
+                    }
+
+                    // 2 sweeping luminous color waves so motion is unmistakably fluid on every cover
+                    let waves = [
+                        (
+                            (accent.r, accent.g, accent.b),
+                            0.50 + 0.42 * (t * 0.95).sin(),
+                            0.35 + 0.40 * (t * 0.72).cos(),
+                            w * 0.46,
+                            h * 0.95,
+                            0.44,
+                        ),
+                        (
+                            palette[0],
+                            0.50 + 0.42 * (t * 0.82 + 2.6).cos(),
+                            0.65 + 0.38 * (t * 0.68 + 1.5).sin(),
+                            w * 0.44,
+                            h * 0.90,
+                            0.40,
+                        ),
+                    ];
+                    for ((r, g, b), fx, fy, rx, ry, peak_a) in waves {
+                        let stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: rgba(r, g, b, peak_a * opacity),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 0.55,
+                                color: rgba(r, g, b, peak_a * 0.30 * opacity),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: rgba(r, g, b, 0.0),
+                            },
+                        ];
+                        if let Ok(stop_col) = self.dc_rt.CreateGradientStopCollection(
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                                center: D2D_POINT_2F {
+                                    x: bounds.left + w * fx,
+                                    y: bounds.top + h * fy,
+                                },
+                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                                radiusX: rx.max(24.0),
+                                radiusY: ry.max(24.0),
+                            };
+                            if let Ok(grad) =
+                                self.dc_rt.CreateRadialGradientBrush(&rprops, None, &stop_col)
+                            {
+                                self.dc_rt.FillRectangle(&bounds, &grad);
+                            }
+                        }
+                    }
+
+                    // Subtle dark scrim so white karaoke lyrics stay razor-sharp
+                    self.dc_rt.FillRectangle(
+                        &bounds,
+                        self.set_brush(rgba(0.02, 0.02, 0.04, 0.28 * opacity)),
+                    );
+                }
+            }
+
+            self.dc_rt.PopLayer();
+        }
+    }
+
+    fn draw_glowing_progress_bar(
+        &self,
+        left: f32,
+        right: f32,
+        cy: f32,
+        h: f32,
+        pct: f32,
+        accent: D2D1_COLOR_F,
+        s: f32,
+    ) {
+        let w = (right - left).max(1.0);
+        let fill_w = (w * pct.clamp(0.0, 1.0)).max(h);
+        unsafe {
+            self.dc_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left,
+                        top: cy - h * 0.5,
+                        right,
+                        bottom: cy + h * 0.5,
+                    },
+                    radiusX: h * 0.5,
+                    radiusY: h * 0.5,
+                },
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.16)),
+            );
+            // Soft luminous halo behind filled bar
+            self.dc_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: left - 1.0 * s,
+                        top: cy - h * 0.5 - 2.0 * s,
+                        right: left + fill_w + 1.0 * s,
+                        bottom: cy + h * 0.5 + 2.0 * s,
+                    },
+                    radiusX: h,
+                    radiusY: h,
+                },
+                self.set_brush(rgba(accent.r, accent.g, accent.b, 0.20)),
+            );
+            self.dc_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left,
+                        top: cy - h * 0.5,
+                        right: left + fill_w,
+                        bottom: cy + h * 0.5,
+                    },
+                    radiusX: h * 0.5,
+                    radiusY: h * 0.5,
+                },
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.96)),
+            );
+        }
+    }
+
+    fn draw_compact_transport(
+        &self,
+        hits: &mut Vec<HitRegion>,
+        center_x: f32,
+        cy: f32,
+        s: f32,
+        is_playing: bool,
+        hovered: Option<UiAction>,
+        accent: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            let prev_cx = center_x - 42.0 * s;
+            let prev_hov = hovered == Some(UiAction::Prev);
+            self.draw_control_hover_bg(prev_cx, cy, 13.0 * s, prev_hov, false, accent);
+            let prev_col = rgba(1.0, 1.0, 1.0, if prev_hov { 1.0 } else { 0.88 });
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: prev_cx - 6.5 * s, y: cy },
+                D2D_POINT_2F { x: prev_cx - 0.5 * s, y: cy - 4.5 * s },
+                D2D_POINT_2F { x: prev_cx - 0.5 * s, y: cy + 4.5 * s },
+                prev_col,
+            );
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: prev_cx - 0.5 * s, y: cy },
+                D2D_POINT_2F { x: prev_cx + 5.5 * s, y: cy - 4.5 * s },
+                D2D_POINT_2F { x: prev_cx + 5.5 * s, y: cy + 4.5 * s },
+                prev_col,
+            );
+            hits.push(HitRegion {
+                left: prev_cx - 14.0 * s,
+                top: cy - 14.0 * s,
+                right: prev_cx + 14.0 * s,
+                bottom: cy + 14.0 * s,
+                action: UiAction::Prev,
+            });
+
+            let play_hov = hovered == Some(UiAction::TogglePlay);
+            self.draw_control_hover_bg(center_x, cy, 14.0 * s, play_hov, false, accent);
+            let play_col = rgba(1.0, 1.0, 1.0, 0.98);
+            if is_playing {
+                self.dc_rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: center_x - 4.5 * s,
+                            top: cy - 6.0 * s,
+                            right: center_x - 1.5 * s,
+                            bottom: cy + 6.0 * s,
+                        },
+                        radiusX: 1.2 * s,
+                        radiusY: 1.2 * s,
+                    },
+                    self.set_brush(play_col),
+                );
+                self.dc_rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: center_x + 1.5 * s,
+                            top: cy - 6.0 * s,
+                            right: center_x + 4.5 * s,
+                            bottom: cy + 6.0 * s,
+                        },
+                        radiusX: 1.2 * s,
+                        radiusY: 1.2 * s,
+                    },
+                    self.set_brush(play_col),
+                );
+            } else {
+                self.draw_filled_triangle(
+                    D2D_POINT_2F { x: center_x - 4.0 * s, y: cy - 6.5 * s },
+                    D2D_POINT_2F { x: center_x + 6.5 * s, y: cy },
+                    D2D_POINT_2F { x: center_x - 4.0 * s, y: cy + 6.5 * s },
+                    play_col,
+                );
+            }
+            hits.push(HitRegion {
+                left: center_x - 15.0 * s,
+                top: cy - 15.0 * s,
+                right: center_x + 15.0 * s,
+                bottom: cy + 15.0 * s,
+                action: UiAction::TogglePlay,
+            });
+
+            let next_cx = center_x + 42.0 * s;
+            let next_hov = hovered == Some(UiAction::Next);
+            self.draw_control_hover_bg(next_cx, cy, 13.0 * s, next_hov, false, accent);
+            let next_col = rgba(1.0, 1.0, 1.0, if next_hov { 1.0 } else { 0.88 });
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: next_cx - 5.5 * s, y: cy - 4.5 * s },
+                D2D_POINT_2F { x: next_cx + 0.5 * s, y: cy },
+                D2D_POINT_2F { x: next_cx - 5.5 * s, y: cy + 4.5 * s },
+                next_col,
+            );
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: next_cx + 0.5 * s, y: cy - 4.5 * s },
+                D2D_POINT_2F { x: next_cx + 6.5 * s, y: cy },
+                D2D_POINT_2F { x: next_cx + 0.5 * s, y: cy + 4.5 * s },
+                next_col,
+            );
+            hits.push(HitRegion {
+                left: next_cx - 14.0 * s,
+                top: cy - 14.0 * s,
+                right: next_cx + 14.0 * s,
+                bottom: cy + 14.0 * s,
+                action: UiAction::Next,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lyrics_region(
+        &mut self,
+        snap: &RenderSnapshot<'_>,
+        active_idx: Option<usize>,
+        effective_ms: i64,
+        lyr_l: f32,
+        lyr_r: f32,
+        y_center: f32,
+        accent: D2D1_COLOR_F,
+        s: f32,
+        single_line: bool,
+    ) {
+        let lyr_w = (lyr_r - lyr_l).max(60.0);
+        let slide = snap.lyric_slide_px * s;
+
+        if snap.media.is_none() {
+            self.draw_plain_text(
+                "Play a song on Spotify",
+                &self.fmt_card_dim,
+                D2D_RECT_F {
+                    left: lyr_l,
+                    top: y_center - 16.0 * s,
+                    right: lyr_r,
+                    bottom: y_center + 16.0 * s,
+                },
+                rgba(1.0, 1.0, 1.0, 0.65),
+            );
+            return;
+        }
+        if snap.loading_lyrics {
+            self.draw_plain_text(
+                "Finding synced lyrics…",
+                &self.fmt_card_dim,
+                D2D_RECT_F {
+                    left: lyr_l,
+                    top: y_center - 15.0 * s,
+                    right: lyr_r,
+                    bottom: y_center + 15.0 * s,
+                },
+                rgba(1.0, 1.0, 1.0, 0.65),
+            );
+            return;
+        }
+        if snap.lyrics.instrumental {
+            self.draw_plain_text(
+                "♪ Instrumental",
+                &self.fmt_card_active,
+                D2D_RECT_F {
+                    left: lyr_l,
+                    top: y_center - 17.0 * s,
+                    right: lyr_r,
+                    bottom: y_center + 17.0 * s,
+                },
+                rgba(1.0, 1.0, 1.0, 0.90),
+            );
+            return;
+        }
+        if snap.lyrics.lines.is_empty() {
+            self.draw_plain_text(
+                if snap.lyrics.plain_lyrics.is_some() {
+                    "Unsynced lyrics only"
+                } else {
+                    "Lyrics not available"
+                },
+                &self.fmt_card_dim,
+                D2D_RECT_F {
+                    left: lyr_l,
+                    top: y_center - 16.0 * s,
+                    right: lyr_r,
+                    bottom: y_center + 16.0 * s,
+                },
+                rgba(1.0, 1.0, 1.0, 0.48),
+            );
+            return;
+        }
+
+        let cur = active_idx.unwrap_or(0);
+        let interlude = interlude_line(&snap.lyrics.lines, effective_ms);
+        // During an interlude the line just sung moves up and the dots take its place.
+        let prev_idx = match (&interlude, active_idx) {
+            (Some(_), idx) => idx,
+            (None, idx) => idx.and_then(|i| i.checked_sub(1)),
+        };
+        if !single_line {
+            if let Some(prev_idx) = prev_idx {
+                // Overlapping vocals: keep the earlier line bright while it is still being sung.
+                let still_sung = snap.lyrics.lines[prev_idx].end_ms > effective_ms;
+                self.draw_fitted_text(
+                    &snap.lyrics.lines[prev_idx].text,
+                    &self.fmt_card_dim,
+                    D2D_RECT_F {
+                        left: lyr_l,
+                        top: y_center - 54.0 * s + slide,
+                        right: lyr_r,
+                        bottom: y_center - 24.0 * s + slide,
+                    },
+                    rgba(1.0, 1.0, 1.0, if still_sung { 0.80 } else { 0.34 }),
+                );
+            }
+        }
+
+        let active_line = interlude.as_ref().unwrap_or(&snap.lyrics.lines[cur]);
+        let has_rom = active_line.romanized_text.is_some();
+        let mode = snap.settings.romaji_mode;
+        let font_key = snap.settings.lyrics_font_px;
+
+        if active_idx.is_some() || interlude.is_some() {
+            if has_rom && mode == RomajiMode::Both {
+                let active_rect = D2D_RECT_F {
+                    left: lyr_l,
+                    top: y_center - 24.0 * s + slide,
+                    right: lyr_r,
+                    bottom: y_center + 10.0 * s + slide,
+                };
+                if let Some(layout) = Self::get_or_build_layout(
+                    &self.dwrite_factory,
+                    &mut self.cached_karaoke_key,
+                    &mut self.cached_karaoke_layout,
+                    &active_line.text,
+                    &self.fmt_card_active,
+                    lyr_w,
+                    34.0 * s,
+                    font_key,
+                ) {
+                    self.draw_karaoke_layout(
+                        &layout,
+                        &active_line.words,
+                        effective_ms,
+                        active_rect,
+                        rgba(1.0, 1.0, 1.0, 0.98),
+                        rgba(1.0, 1.0, 1.0, 0.42),
+                        snap.settings.karaoke_effect,
+                        s,
+                    );
+                }
+                if let Some(rom) = &active_line.romanized_text {
+                    let rom_rect = D2D_RECT_F {
+                        left: lyr_l,
+                        top: y_center + 8.0 * s + slide,
+                        right: lyr_r,
+                        bottom: y_center + 34.0 * s + slide,
+                    };
+                    if let Some(rlayout) = Self::get_or_build_layout(
+                        &self.dwrite_factory,
+                        &mut self.cached_romaji_key,
+                        &mut self.cached_romaji_layout,
+                        rom,
+                        &self.fmt_card_romaji,
+                        lyr_w,
+                        26.0 * s,
+                        font_key,
+                    ) {
+                        self.draw_karaoke_layout(
+                            &rlayout,
+                            &active_line.romanized_words,
+                            effective_ms,
+                            rom_rect,
+                            rgba(accent.r, accent.g, accent.b, 0.96),
+                            rgba(1.0, 1.0, 1.0, 0.36),
+                            snap.settings.karaoke_effect,
+                            s,
+                        );
+                    }
+                }
+            } else {
+                let (txt, words) = if has_rom && mode == RomajiMode::Romaji {
+                    (
+                        active_line.romanized_text.as_deref().unwrap_or(&active_line.text),
+                        active_line.romanized_words.as_slice(),
+                    )
+                } else {
+                    (active_line.text.as_str(), active_line.words.as_slice())
+                };
+                let active_rect = D2D_RECT_F {
+                    left: lyr_l,
+                    top: y_center - 20.0 * s + slide,
+                    right: lyr_r,
+                    bottom: y_center + 24.0 * s + slide,
+                };
+                if let Some(layout) = Self::get_or_build_layout(
+                    &self.dwrite_factory,
+                    &mut self.cached_karaoke_key,
+                    &mut self.cached_karaoke_layout,
+                    txt,
+                    &self.fmt_card_active,
+                    lyr_w,
+                    44.0 * s,
+                    font_key,
+                ) {
+                    self.draw_karaoke_layout(
+                        &layout,
+                        words,
+                        effective_ms,
+                        active_rect,
+                        rgba(1.0, 1.0, 1.0, 0.98),
+                        rgba(1.0, 1.0, 1.0, 0.42),
+                        snap.settings.karaoke_effect,
+                        s,
+                    );
+                }
+            }
+        } else {
+            self.draw_fitted_text(
+                &active_line.text,
+                &self.fmt_card_dim,
+                D2D_RECT_F {
+                    left: lyr_l,
+                    top: y_center - 20.0 * s,
+                    right: lyr_r,
+                    bottom: y_center + 22.0 * s,
+                },
+                rgba(1.0, 1.0, 1.0, 0.56),
+            );
+        }
+
+        let mut next_top = 38.0;
+        if let (Some(backing), true) = (&active_line.background, active_idx.is_some()) {
+            let top = if has_rom && mode == RomajiMode::Both { 32.0 } else { 16.0 };
+            next_top = f32::max(next_top, top + 20.0);
+            let rect = D2D_RECT_F {
+                left: lyr_l,
+                top: y_center + top * s + slide,
+                right: lyr_r,
+                bottom: y_center + (top + 20.0) * s + slide,
+            };
+            let fmt = self.fmt_card_romaji.clone();
+            self.draw_backing_vocal(backing, effective_ms, rect, &fmt, snap.settings, s);
+        }
+
+        if !single_line {
+            let next_idx = match (active_idx, &interlude) {
+                (Some(_), _) => cur + 1,
+                (None, Some(_)) => 0,
+                (None, None) => 1,
+            };
+            if let Some(next_line) = snap.lyrics.lines.get(next_idx) {
+                self.draw_fitted_text(
+                    &next_line.text,
+                    &self.fmt_card_dim,
+                    D2D_RECT_F {
+                        left: lyr_l,
+                        top: y_center + next_top * s + slide,
+                        right: lyr_r,
+                        bottom: y_center + (next_top + 30.0) * s + slide,
+                    },
+                    rgba(1.0, 1.0, 1.0, 0.34),
+                );
+            }
+        }
+    }
+
+    /// Like `draw_plain_text`, but a long lyric shrinks instead of being cut off.
+    fn draw_fitted_text(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
+        let wtext: Vec<u16> = text.encode_utf16().collect();
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        unsafe {
+            if let Ok(layout) = self.dwrite_factory.CreateTextLayout(&wtext, fmt, w, h) {
+                fit_layout(&layout, fmt, wtext.len() as u32, w, h);
+                self.dc_rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    &layout,
+                    self.set_brush(color),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+
+    fn draw_plain_text(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        unsafe {
+            let wtext: Vec<u16> = text.encode_utf16().collect();
+            self.dc_rt.DrawText(
+                &wtext,
+                fmt,
+                &rect,
+                self.set_brush(color),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn create_notch_geometry(
+        &self,
+        w: f32,
+        h: f32,
+        ear: f32,
+        bottom_r: f32,
+        flip_h: Option<f32>,
+    ) -> windows::core::Result<ID2D1PathGeometry> {
+        unsafe {
+            let geo = self.d2d_factory.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            let body_l = ear;
+            let body_r = w - ear;
+            let br = bottom_r.min((body_r - body_l) * 0.45).min((h - ear) * 0.48);
+
+            // Flush-edge notch with smooth concave outward-curving ears (Nusa ss1).
+            // `flip_h` mirrors it vertically so it sits on the bottom edge instead.
+            let pt = |x: f32, y: f32| D2D_POINT_2F {
+                x,
+                y: flip_h.map_or(y, |total| total - y),
+            };
+            sink.BeginFigure(pt(0.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(ear * 0.65, 0.0),
+                point2: pt(body_l, ear * 0.35),
+                point3: pt(body_l, ear),
+            });
+            sink.AddLine(pt(body_l, h - br));
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(body_l, h - br * 0.45),
+                point2: pt(body_l + br * 0.45, h),
+                point3: pt(body_l + br, h),
+            });
+            sink.AddLine(pt(body_r - br, h));
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(body_r - br * 0.45, h),
+                point2: pt(body_r, h - br * 0.45),
+                point3: pt(body_r, h - br),
+            });
+            sink.AddLine(pt(body_r, ear));
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(body_r, ear * 0.35),
+                point2: pt(w - ear * 0.65, 0.0),
+                point3: pt(w, 0.0),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(geo)
+        }
+    }
+
+    fn draw_filled_triangle(
+        &self,
+        p0: D2D_POINT_2F,
+        p1: D2D_POINT_2F,
+        p2: D2D_POINT_2F,
+        color: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            let Ok(geo): windows::core::Result<ID2D1PathGeometry> =
+                self.d2d_factory.CreatePathGeometry()
+            else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(p1);
+            sink.AddLine(p2);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.dc_rt.FillGeometry(&geo, self.set_brush(color), None);
+        }
+    }
+
+    fn draw_control_hover_bg(&self, cx: f32, cy: f32, r: f32, hovered: bool, active: bool, accent: D2D1_COLOR_F) {
+        if !hovered && !active {
+            return;
+        }
+        let col = if hovered {
+            rgba(1.0, 1.0, 1.0, 0.14)
+        } else {
+            rgba(accent.r, accent.g, accent.b, 0.18)
+        };
+        unsafe {
+            self.dc_rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                self.set_brush(col),
+            );
+        }
+    }
+
+    fn draw_nusa_player_controls(
+        &self,
+        hits: &mut Vec<HitRegion>,
+        body_left: f32,
+        cy: f32,
+        s: f32,
+        is_playing: bool,
+        romaji_mode: RomajiMode,
+        hovered: Option<UiAction>,
+        accent: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            // 1. Far-left Romaji mode icon button (28x28 hit target)
+            // Original: 文 (goresan/script), Romaji: A (huruf), Both: 文A (goresan + huruf)
+            let ly_cx = body_left + 38.0 * s;
+            let ly_hov = hovered == Some(UiAction::CycleRomaji);
+            let ly_active = romaji_mode != RomajiMode::Original;
+            self.draw_control_hover_bg(ly_cx, cy, 14.0 * s, ly_hov, ly_active, accent);
+
+            let ly_col = if ly_active || ly_hov {
+                rgba(1.0, 1.0, 1.0, 0.96)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.68)
+            };
+            let glyph = match romaji_mode {
+                RomajiMode::Original => "文",
+                RomajiMode::Romaji => "A",
+                RomajiMode::Both => "文A",
+            };
+            self.draw_plain_text(
+                glyph,
+                &self.fmt_idle,
+                D2D_RECT_F {
+                    left: ly_cx - 15.0 * s,
+                    top: cy - 12.0 * s,
+                    right: ly_cx + 15.0 * s,
+                    bottom: cy + 12.0 * s,
+                },
+                ly_col,
+            );
+            hits.push(HitRegion {
+                left: ly_cx - 15.0 * s,
+                top: cy - 15.0 * s,
+                right: ly_cx + 15.0 * s,
+                bottom: cy + 15.0 * s,
+                action: UiAction::CycleRomaji,
+            });
+
+            // 2. Prev (double left triangles like Screenshot 1)
+            let prev_cx = body_left + 106.0 * s;
+            let prev_hov = hovered == Some(UiAction::Prev);
+            self.draw_control_hover_bg(prev_cx, cy, 14.0 * s, prev_hov, false, accent);
+            let prev_col = if prev_hov {
+                rgba(1.0, 1.0, 1.0, 1.0)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.90)
+            };
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: prev_cx - 7.5 * s, y: cy },
+                D2D_POINT_2F { x: prev_cx - 0.5 * s, y: cy - 5.0 * s },
+                D2D_POINT_2F { x: prev_cx - 0.5 * s, y: cy + 5.0 * s },
+                prev_col,
+            );
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: prev_cx - 1.0 * s, y: cy },
+                D2D_POINT_2F { x: prev_cx + 6.0 * s, y: cy - 5.0 * s },
+                D2D_POINT_2F { x: prev_cx + 6.0 * s, y: cy + 5.0 * s },
+                prev_col,
+            );
+            hits.push(HitRegion {
+                left: prev_cx - 15.0 * s,
+                top: cy - 15.0 * s,
+                right: prev_cx + 15.0 * s,
+                bottom: cy + 15.0 * s,
+                action: UiAction::Prev,
+            });
+
+            // 3. Play / Pause (clean white vector icon like Screenshot 1)
+            let play_cx = body_left + 156.0 * s;
+            let play_hov = hovered == Some(UiAction::TogglePlay);
+            self.draw_control_hover_bg(play_cx, cy, 15.0 * s, play_hov, false, accent);
+            let play_col = rgba(1.0, 1.0, 1.0, 0.98);
+            if is_playing {
+                self.dc_rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: play_cx - 5.0 * s,
+                            top: cy - 6.5 * s,
+                            right: play_cx - 1.6 * s,
+                            bottom: cy + 6.5 * s,
+                        },
+                        radiusX: 1.0 * s,
+                        radiusY: 1.0 * s,
+                    },
+                    self.set_brush(play_col),
+                );
+                self.dc_rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: play_cx + 1.6 * s,
+                            top: cy - 6.5 * s,
+                            right: play_cx + 5.0 * s,
+                            bottom: cy + 6.5 * s,
+                        },
+                        radiusX: 1.0 * s,
+                        radiusY: 1.0 * s,
+                    },
+                    self.set_brush(play_col),
+                );
+            } else {
+                self.draw_filled_triangle(
+                    D2D_POINT_2F { x: play_cx - 4.5 * s, y: cy - 7.0 * s },
+                    D2D_POINT_2F { x: play_cx + 7.0 * s, y: cy },
+                    D2D_POINT_2F { x: play_cx - 4.5 * s, y: cy + 7.0 * s },
+                    play_col,
+                );
+            }
+            hits.push(HitRegion {
+                left: play_cx - 16.0 * s,
+                top: cy - 16.0 * s,
+                right: play_cx + 16.0 * s,
+                bottom: cy + 16.0 * s,
+                action: UiAction::TogglePlay,
+            });
+
+            // 4. Next (double right triangles)
+            let next_cx = body_left + 206.0 * s;
+            let next_hov = hovered == Some(UiAction::Next);
+            self.draw_control_hover_bg(next_cx, cy, 14.0 * s, next_hov, false, accent);
+            let next_col = if next_hov {
+                rgba(1.0, 1.0, 1.0, 1.0)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.90)
+            };
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: next_cx - 6.0 * s, y: cy - 5.0 * s },
+                D2D_POINT_2F { x: next_cx + 1.0 * s, y: cy },
+                D2D_POINT_2F { x: next_cx - 6.0 * s, y: cy + 5.0 * s },
+                next_col,
+            );
+            self.draw_filled_triangle(
+                D2D_POINT_2F { x: next_cx + 0.5 * s, y: cy - 5.0 * s },
+                D2D_POINT_2F { x: next_cx + 7.5 * s, y: cy },
+                D2D_POINT_2F { x: next_cx + 0.5 * s, y: cy + 5.0 * s },
+                next_col,
+            );
+            hits.push(HitRegion {
+                left: next_cx - 15.0 * s,
+                top: cy - 15.0 * s,
+                right: next_cx + 15.0 * s,
+                bottom: cy + 15.0 * s,
+                action: UiAction::Next,
+            });
+        }
+    }
+
+    fn draw_pin_and_gear(
+        &self,
+        hits: &mut Vec<HitRegion>,
+        body_right: f32,
+        s: f32,
+        pinned: bool,
+        hovered: Option<UiAction>,
+        accent: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            let cy = 22.0 * s;
+
+            // Pin button (24x24)
+            let pin_cx = body_right - 74.0 * s;
+            let pin_hov = hovered == Some(UiAction::TogglePin);
+            self.draw_control_hover_bg(pin_cx, cy, 12.0 * s, pin_hov, pinned, accent);
+            let pin_col = if pinned {
+                accent
+            } else if pin_hov {
+                rgba(1.0, 1.0, 1.0, 0.96)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.45)
+            };
+            self.dc_rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: pin_cx, y: cy - 1.5 * s },
+                    radiusX: 3.8 * s,
+                    radiusY: 3.8 * s,
+                },
+                self.set_brush(pin_col),
+                1.4 * s,
+                None,
+            );
+            self.dc_rt.DrawLine(
+                D2D_POINT_2F { x: pin_cx, y: cy + 2.3 * s },
+                D2D_POINT_2F { x: pin_cx, y: cy + 6.5 * s },
+                self.set_brush(pin_col),
+                1.5 * s,
+                None,
+            );
+            hits.push(HitRegion {
+                left: pin_cx - 12.0 * s,
+                top: cy - 12.0 * s,
+                right: pin_cx + 12.0 * s,
+                bottom: cy + 12.0 * s,
+                action: UiAction::TogglePin,
+            });
+
+            // Settings Gear button (24x24)
+            let gear_cx = body_right - 47.0 * s;
+            let gear_hov = hovered == Some(UiAction::OpenSettings);
+            self.draw_control_hover_bg(gear_cx, cy, 12.0 * s, gear_hov, false, accent);
+            let gear_col = if gear_hov {
+                rgba(1.0, 1.0, 1.0, 0.98)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.45)
+            };
+            self.dc_rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: gear_cx, y: cy },
+                    radiusX: 3.6 * s,
+                    radiusY: 3.6 * s,
+                },
+                self.set_brush(gear_col),
+                1.4 * s,
+                None,
+            );
+            for i in 0..6 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_3;
+                let (sn, cs) = ang.sin_cos();
+                self.dc_rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: gear_cx + cs * 4.5 * s,
+                        y: cy + sn * 4.5 * s,
+                    },
+                    D2D_POINT_2F {
+                        x: gear_cx + cs * 6.4 * s,
+                        y: cy + sn * 6.4 * s,
+                    },
+                    self.set_brush(gear_col),
+                    1.5 * s,
+                    None,
+                );
+            }
+            hits.push(HitRegion {
+                left: gear_cx - 12.0 * s,
+                top: cy - 12.0 * s,
+                right: gear_cx + 12.0 * s,
+                bottom: cy + 12.0 * s,
+                action: UiAction::OpenSettings,
+            });
+
+            // Close / Exit button (24x24)
+            let close_cx = body_right - 20.0 * s;
+            let close_hov = hovered == Some(UiAction::Close);
+            if close_hov {
+                self.dc_rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: close_cx, y: cy },
+                        radiusX: 12.0 * s,
+                        radiusY: 12.0 * s,
+                    },
+                    self.set_brush(rgba(0.90, 0.26, 0.26, 0.85)),
+                );
+            }
+            let close_col = if close_hov {
+                rgba(1.0, 1.0, 1.0, 1.0)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.45)
+            };
+            self.dc_rt.DrawLine(
+                D2D_POINT_2F { x: close_cx - 3.8 * s, y: cy - 3.8 * s },
+                D2D_POINT_2F { x: close_cx + 3.8 * s, y: cy + 3.8 * s },
+                self.set_brush(close_col),
+                1.5 * s,
+                None,
+            );
+            self.dc_rt.DrawLine(
+                D2D_POINT_2F { x: close_cx + 3.8 * s, y: cy - 3.8 * s },
+                D2D_POINT_2F { x: close_cx - 3.8 * s, y: cy + 3.8 * s },
+                self.set_brush(close_col),
+                1.5 * s,
+                None,
+            );
+            hits.push(HitRegion {
+                left: close_cx - 12.0 * s,
+                top: cy - 12.0 * s,
+                right: close_cx + 12.0 * s,
+                bottom: cy + 12.0 * s,
+                action: UiAction::Close,
+            });
+        }
+    }
+
+    pub fn render_to_window(
+        &mut self,
+        hwnd: HWND,
+        snap: &RenderSnapshot<'_>,
+    ) -> Vec<HitRegion> {
+        let w = snap.cur_w_px.max(32);
+        let h = snap.cur_h_px.max(24);
+        let s = snap.scale;
+        let is_idle = snap.media.is_none();
+
+        self.ensure_surface_capacity(w, h);
+        if self.mem_dc.is_invalid() {
+            return Vec::new();
+        }
+        self.sync_formats(s, snap.settings.lyrics_font_px);
+
+        let mut hits = Vec::new();
+        let accent = match snap.settings.accent_mode {
+            AccentMode::Fixed([r, g, b]) => {
+                rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+            }
+            AccentMode::AlbumArt => snap
+                .media
+                .and_then(|m| m.album_art.as_ref())
+                .and_then(|a| a.accent_rgb)
+                .map(|(r, g, b)| rgba(r, g, b, 1.0))
+                .unwrap_or_else(|| rgba(0.42, 0.38, 0.96, 1.0)),
+        };
+
+        let palette = snap
+            .media
+            .and_then(|m| m.album_art.as_ref())
+            .map(|a| a.palette)
+            .unwrap_or([
+                (accent.r * 0.75, accent.g * 0.75, accent.b * 0.75),
+                (accent.r * 0.55, accent.g * 0.65, accent.b * 0.85),
+                (accent.r * 0.35, accent.g * 0.35, accent.b * 0.55),
+                (accent.r * 0.60, accent.g * 0.45, accent.b * 0.75),
+            ]);
+
+        let opacity = snap.settings.opacity_pct as f32 / 100.0;
+        let track_key = snap.media.map(MediaState::track_key).unwrap_or_default();
+        let effective_ms = snap.display_ms + snap.settings.effective_offset_ms(&track_key);
+        let active_idx = find_active_line_index(&snap.lyrics.lines, effective_ms);
+
+        let draw_expanded = snap.is_expanded && snap.morph_t >= 0.45;
+        let ear_px = if draw_expanded {
+            16.0 * s * ((snap.morph_t - 0.45) / 0.55).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        unsafe {
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            if self.dc_rt.BindDC(self.mem_dc, &bind_rect).is_err() {
+                return hits;
+            }
+            self.sync_album_art_bitmap(snap.media);
+
+            self.dc_rt.BeginDraw();
+            self.dc_rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+
+            let wf = w as f32;
+            let hf = h as f32;
+
+            if draw_expanded {
+                let body_left = ear_px;
+                let body_right = wf - ear_px;
+                let notch_h = (hf - 3.0 * s).max(40.0);
+                let at_bottom = snap.settings.island_position.is_bottom();
+                let notch_top = if at_bottom { hf - notch_h } else { 0.0 };
+
+                if let Ok(notch_geo) = self.create_notch_geometry(
+                    wf,
+                    notch_h,
+                    ear_px,
+                    26.0 * s,
+                    at_bottom.then_some(hf),
+                ) {
+                    // Base #08080B notch surface
+                    self.dc_rt.FillGeometry(
+                        &notch_geo,
+                        self.set_brush(rgba(0.031, 0.031, 0.043, opacity)),
+                        None,
+                    );
+
+                    // Dynamic background effect (Album Mesh / Ambient / Solid)
+                    if snap.media.is_some() {
+                        let notch_clip: ID2D1Geometry = notch_geo.clone().into();
+                        self.draw_bg_effect(
+                            D2D_RECT_F {
+                                left: 0.0,
+                                top: notch_top,
+                                right: wf,
+                                bottom: notch_top + notch_h,
+                            },
+                            &notch_clip,
+                            snap.settings.bg_effect,
+                            accent,
+                            palette,
+                            opacity,
+                            snap.anim_time_sec,
+                        );
+                    }
+
+                    // Subtle inner rim on the notch
+                    self.dc_rt.DrawGeometry(
+                        &notch_geo,
+                        self.set_brush(rgba(1.0, 1.0, 1.0, 0.10)),
+                        1.0,
+                        None,
+                    );
+                }
+
+                self.draw_pin_and_gear(
+                    &mut hits,
+                    body_right,
+                    s,
+                    snap.settings.pinned_expanded,
+                    snap.hovered_action,
+                    accent,
+                );
+
+                let (title, artist_album, is_playing) = match snap.media {
+                    Some(m) => {
+                        let sub = if m.album.is_empty() {
+                            m.artist.clone()
+                        } else {
+                            format!("{} — {}", m.artist, m.album)
+                        };
+                        (m.title.as_str(), sub, m.is_playing)
+                    }
+                    None => ("Auri", "Waiting for Spotify".to_string(), false),
+                };
+
+                let dur_ms = snap.media.map(|m| m.duration_ms).unwrap_or(0);
+                let clamped_ms = if dur_ms > 0 {
+                    snap.display_ms.clamp(0, dur_ms)
+                } else {
+                    snap.display_ms.max(0)
+                };
+                let pct = if dur_ms > 0 {
+                    (clamped_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let rem_label = if dur_ms > 0 {
+                    format!("-{}", format_time(dur_ms.saturating_sub(clamped_ms)))
+                } else {
+                    "-0:00".to_string()
+                };
+                let body_cx = (body_left + body_right) * 0.5;
+
+                match snap.settings.player_layout {
+                    PlayerLayout::SideBySide => {
+                        let div_x = body_left + 276.0 * s;
+                        self.dc_rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: div_x,
+                                top: 22.0 * s,
+                                right: div_x + 1.0,
+                                bottom: notch_h - 22.0 * s,
+                            },
+                            self.set_brush(rgba(1.0, 1.0, 1.0, 0.10)),
+                        );
+
+                        self.draw_rounded_album_art(
+                            D2D_RECT_F {
+                                left: body_left + 22.0 * s,
+                                top: 20.0 * s,
+                                right: body_left + 86.0 * s,
+                                bottom: 84.0 * s,
+                            },
+                            14.0 * s,
+                            accent,
+                        );
+                        self.draw_plain_text(
+                            title,
+                            &self.fmt_title,
+                            D2D_RECT_F {
+                                left: body_left + 98.0 * s,
+                                top: 30.0 * s,
+                                right: body_left + 264.0 * s,
+                                bottom: 52.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.98),
+                        );
+                        self.draw_plain_text(
+                            &artist_album,
+                            &self.fmt_artist,
+                            D2D_RECT_F {
+                                left: body_left + 98.0 * s,
+                                top: 52.0 * s,
+                                right: body_left + 264.0 * s,
+                                bottom: 72.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.56),
+                        );
+
+                        let prog_y = 109.0 * s;
+                        self.draw_plain_text(
+                            &format_time(clamped_ms),
+                            &self.fmt_time_left,
+                            D2D_RECT_F {
+                                left: body_left + 22.0 * s,
+                                top: prog_y - 8.0 * s,
+                                right: body_left + 60.0 * s,
+                                bottom: prog_y + 8.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.72),
+                        );
+                        self.draw_plain_text(
+                            &rem_label,
+                            &self.fmt_time_right,
+                            D2D_RECT_F {
+                                left: body_left + 216.0 * s,
+                                top: prog_y - 8.0 * s,
+                                right: body_left + 262.0 * s,
+                                bottom: prog_y + 8.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.62),
+                        );
+                        self.draw_glowing_progress_bar(
+                            body_left + 64.0 * s,
+                            body_left + 212.0 * s,
+                            prog_y,
+                            4.5 * s,
+                            pct,
+                            accent,
+                            s,
+                        );
+
+                        self.draw_nusa_player_controls(
+                            &mut hits,
+                            body_left,
+                            149.0 * s,
+                            s,
+                            is_playing,
+                            snap.settings.romaji_mode,
+                            snap.hovered_action,
+                            accent,
+                        );
+                        self.draw_lyrics_region(
+                            snap,
+                            active_idx,
+                            effective_ms,
+                            body_left + 294.0 * s,
+                            (body_right - 20.0 * s).max(body_left + 354.0 * s),
+                            96.0 * s,
+                            accent,
+                            s,
+                            false,
+                        );
+                    }
+                    PlayerLayout::Classic => {
+                        self.draw_rounded_album_art(
+                            D2D_RECT_F {
+                                left: body_left + 34.0 * s,
+                                top: 34.0 * s,
+                                right: body_left + 152.0 * s,
+                                bottom: 152.0 * s,
+                            },
+                            18.0 * s,
+                            accent,
+                        );
+                        let col_l = body_left + 178.0 * s;
+                        let col_r = body_right - 34.0 * s;
+                        self.draw_plain_text(
+                            title,
+                            &self.fmt_card_active,
+                            D2D_RECT_F {
+                                left: col_l,
+                                top: 40.0 * s,
+                                right: col_r - 70.0 * s,
+                                bottom: 68.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.98),
+                        );
+                        self.draw_plain_text(
+                            &artist_album,
+                            &self.fmt_artist,
+                            D2D_RECT_F {
+                                left: col_l,
+                                top: 70.0 * s,
+                                right: col_r,
+                                bottom: 92.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.62),
+                        );
+                        let prog_y = 110.0 * s;
+                        self.draw_plain_text(
+                            &format_time(clamped_ms),
+                            &self.fmt_time_left,
+                            D2D_RECT_F {
+                                left: col_l,
+                                top: prog_y - 8.0 * s,
+                                right: col_l + 40.0 * s,
+                                bottom: prog_y + 8.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.72),
+                        );
+                        self.draw_plain_text(
+                            &rem_label,
+                            &self.fmt_time_right,
+                            D2D_RECT_F {
+                                left: col_r - 44.0 * s,
+                                top: prog_y - 8.0 * s,
+                                right: col_r,
+                                bottom: prog_y + 8.0 * s,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.62),
+                        );
+                        self.draw_glowing_progress_bar(
+                            col_l + 44.0 * s,
+                            col_r - 48.0 * s,
+                            prog_y,
+                            5.0 * s,
+                            pct,
+                            accent,
+                            s,
+                        );
+                        self.draw_compact_transport(
+                            &mut hits,
+                            (col_l + col_r) * 0.5,
+                            148.0 * s,
+                            s,
+                            is_playing,
+                            snap.hovered_action,
+                            accent,
+                        );
+                    }
+                    PlayerLayout::LyricsBar => {
+                        let art_sz = 48.0 * s;
+                        self.draw_rounded_album_art(
+                            D2D_RECT_F {
+                                left: body_cx - art_sz * 0.5,
+                                top: 18.0 * s,
+                                right: body_cx + art_sz * 0.5,
+                                bottom: 18.0 * s + art_sz,
+                            },
+                            11.0 * s,
+                            accent,
+                        );
+                        self.draw_lyrics_region(
+                            snap,
+                            active_idx,
+                            effective_ms,
+                            body_left + 44.0 * s,
+                            body_right - 44.0 * s,
+                            106.0 * s,
+                            accent,
+                            s,
+                            true,
+                        );
+                        self.draw_glowing_progress_bar(
+                            body_left + 44.0 * s,
+                            body_right - 44.0 * s,
+                            154.0 * s,
+                            5.5 * s,
+                            pct,
+                            accent,
+                            s,
+                        );
+                    }
+                }
+            } else {
+                // CLOSED PILL (Idle 112x34 or Live Music Pill 460x44 / 460x52)
+                let pad = 1.5 * s;
+                let pill_rect = D2D_RECT_F {
+                    left: pad,
+                    top: pad,
+                    right: wf - pad,
+                    bottom: hf - pad,
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: pill_rect,
+                    radiusX: snap.cur_radius_px,
+                    radiusY: snap.cur_radius_px,
+                };
+
+                self.dc_rt.FillRoundedRectangle(
+                    &rr,
+                    self.set_brush(rgba(0.031, 0.031, 0.043, opacity)),
+                );
+                if snap.media.is_some() && snap.settings.bg_effect != BgEffect::Solid {
+                    if let Ok(pill_geo) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr) {
+                        let pill_clip: ID2D1Geometry = pill_geo.into();
+                        self.draw_bg_effect(
+                            pill_rect,
+                            &pill_clip,
+                            snap.settings.bg_effect,
+                            accent,
+                            palette,
+                            opacity,
+                            snap.anim_time_sec,
+                        );
+                    }
+                }
+                self.dc_rt.DrawRoundedRectangle(
+                    &rr,
+                    self.set_brush(rgba(1.0, 1.0, 1.0, 0.12)),
+                    1.0,
+                    None,
+                );
+
+                if is_idle {
+                    let pulse = 0.50 + 0.50 * (snap.anim_time_sec * 2.2).sin().abs();
+                    self.dc_rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: 16.0 * s,
+                                y: hf * 0.5,
+                            },
+                            radiusX: 3.0 * s,
+                            radiusY: 3.0 * s,
+                        },
+                        self.set_brush(rgba(accent.r, accent.g, accent.b, pulse)),
+                    );
+                    self.draw_plain_text(
+                        "Auri",
+                        &self.fmt_idle,
+                        D2D_RECT_F {
+                            left: 22.0 * s,
+                            top: 2.0,
+                            right: wf - 10.0 * s,
+                            bottom: hf - 2.0,
+                        },
+                        rgba(1.0, 1.0, 1.0, 0.88),
+                    );
+                } else if let Some(media) = snap.media {
+                    let art_sz = 26.0 * s;
+                    let art_y = (hf - art_sz) * 0.5;
+                    let art_rect = D2D_RECT_F {
+                        left: 10.0 * s,
+                        top: art_y,
+                        right: 10.0 * s + art_sz,
+                        bottom: art_y + art_sz,
+                    };
+                    self.draw_rounded_album_art(art_rect, art_sz * 0.5, accent);
+
+                    match snap.settings.pill_style {
+                        PillStyle::MinimalArt => {
+                            self.draw_plain_text(
+                                &media.title,
+                                &self.fmt_idle,
+                                D2D_RECT_F {
+                                    left: 42.0 * s,
+                                    top: 2.0,
+                                    right: wf - 38.0 * s,
+                                    bottom: hf - 2.0,
+                                },
+                                rgba(1.0, 1.0, 1.0, 0.94),
+                            );
+                            self.draw_waveform(
+                                wf - 29.0 * s,
+                                hf * 0.5,
+                                s,
+                                media.is_playing,
+                                snap.anim_time_sec,
+                                accent,
+                            );
+                        }
+                        PillStyle::Lyrics => {
+                            let text_l = 44.0 * s;
+                            let text_r = (wf - 36.0 * s).max(text_l + 40.0);
+
+                            if snap.loading_lyrics {
+                                self.draw_plain_text(
+                                    &format!("{} — {}", media.title, media.artist),
+                                    &self.fmt_pill_lyric,
+                                    D2D_RECT_F {
+                                        left: text_l,
+                                        top: 2.0,
+                                        right: text_r,
+                                        bottom: hf - 2.0,
+                                    },
+                                    rgba(1.0, 1.0, 1.0, 0.68),
+                                );
+                            } else if snap.lyrics.instrumental {
+                                self.draw_plain_text(
+                                    "♪ Instrumental",
+                                    &self.fmt_pill_lyric,
+                                    D2D_RECT_F {
+                                        left: text_l,
+                                        top: 2.0,
+                                        right: text_r,
+                                        bottom: hf - 2.0,
+                                    },
+                                    rgba(1.0, 1.0, 1.0, 0.72),
+                                );
+                            } else if let Some(line) =
+                                interlude_line(&snap.lyrics.lines, effective_ms)
+                                    .as_ref()
+                                    .or_else(|| active_idx.map(|i| &snap.lyrics.lines[i]))
+                            {
+                                let has_rom = line.romanized_text.is_some();
+                                let mode = snap.settings.romaji_mode;
+                                let font_key = snap.settings.lyrics_font_px;
+
+                                if has_rom && mode == RomajiMode::Both {
+                                    let r1 = D2D_RECT_F {
+                                        left: text_l,
+                                        top: 4.0 * s,
+                                        right: text_r,
+                                        bottom: 26.0 * s,
+                                    };
+                                    if let Some(layout) = Self::get_or_build_layout(
+                                        &self.dwrite_factory,
+                                        &mut self.cached_karaoke_key,
+                                        &mut self.cached_karaoke_layout,
+                                        &line.text,
+                                        &self.fmt_pill_lyric,
+                                        text_r - text_l,
+                                        22.0 * s,
+                                        font_key,
+                                    ) {
+                                        self.draw_karaoke_layout(
+                                            &layout,
+                                            &line.words,
+                                            effective_ms,
+                                            r1,
+                                            rgba(1.0, 1.0, 1.0, 0.98),
+                                            rgba(1.0, 1.0, 1.0, 0.48),
+                                            snap.settings.karaoke_effect,
+                                            s,
+                                        );
+                                    }
+                                    if let Some(rom) = &line.romanized_text {
+                                        let r2 = D2D_RECT_F {
+                                            left: text_l,
+                                            top: 25.0 * s,
+                                            right: text_r,
+                                            bottom: 48.0 * s,
+                                        };
+                                        if let Some(rlayout) = Self::get_or_build_layout(
+                                            &self.dwrite_factory,
+                                            &mut self.cached_romaji_key,
+                                            &mut self.cached_romaji_layout,
+                                            rom,
+                                            &self.fmt_pill_romaji,
+                                            text_r - text_l,
+                                            20.0 * s,
+                                            font_key,
+                                        ) {
+                                            self.draw_karaoke_layout(
+                                                &rlayout,
+                                                &line.romanized_words,
+                                                effective_ms,
+                                                r2,
+                                                rgba(1.0, 1.0, 1.0, 0.90),
+                                                rgba(1.0, 1.0, 1.0, 0.42),
+                                                snap.settings.karaoke_effect,
+                                                s,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    let (txt, words) = if has_rom && mode == RomajiMode::Romaji {
+                                        (
+                                            line.romanized_text.as_deref().unwrap_or(&line.text),
+                                            line.romanized_words.as_slice(),
+                                        )
+                                    } else {
+                                        (line.text.as_str(), line.words.as_slice())
+                                    };
+                                    let r1 = D2D_RECT_F {
+                                        left: text_l,
+                                        top: 2.0,
+                                        right: text_r,
+                                        bottom: if line.background.is_some() {
+                                            hf * 0.55
+                                        } else {
+                                            hf - 2.0
+                                        },
+                                    };
+                                    if let Some(layout) = Self::get_or_build_layout(
+                                        &self.dwrite_factory,
+                                        &mut self.cached_karaoke_key,
+                                        &mut self.cached_karaoke_layout,
+                                        txt,
+                                        &self.fmt_pill_lyric,
+                                        text_r - text_l,
+                                        r1.bottom - r1.top,
+                                        font_key,
+                                    ) {
+                                        self.draw_karaoke_layout(
+                                            &layout,
+                                            words,
+                                            effective_ms,
+                                            r1,
+                                            rgba(1.0, 1.0, 1.0, 0.98),
+                                            rgba(1.0, 1.0, 1.0, 0.48),
+                                            snap.settings.karaoke_effect,
+                                            s,
+                                        );
+                                    }
+                                }
+                                if let Some(backing) = &line.background {
+                                    let stacked = has_rom && mode == RomajiMode::Both;
+                                    let rect = D2D_RECT_F {
+                                        left: text_l,
+                                        top: if stacked { 46.0 * s } else { hf * 0.55 },
+                                        right: text_r,
+                                        bottom: hf - 3.0 * s,
+                                    };
+                                    let fmt = self.fmt_pill_romaji.clone();
+                                    self.draw_backing_vocal(
+                                        backing,
+                                        effective_ms,
+                                        rect,
+                                        &fmt,
+                                        snap.settings,
+                                        s,
+                                    );
+                                }
+                            } else if let Some(first) = snap.lyrics.lines.first() {
+                                self.draw_plain_text(
+                                    &format!("♪ {}", first.text),
+                                    &self.fmt_pill_lyric,
+                                    D2D_RECT_F {
+                                        left: text_l,
+                                        top: 2.0,
+                                        right: text_r,
+                                        bottom: hf - 2.0,
+                                    },
+                                    rgba(1.0, 1.0, 1.0, 0.62),
+                                );
+                            } else {
+                                self.draw_plain_text(
+                                    &format!("{} — {}", media.title, media.artist),
+                                    &self.fmt_pill_lyric,
+                                    D2D_RECT_F {
+                                        left: text_l,
+                                        top: 2.0,
+                                        right: text_r,
+                                        bottom: hf - 2.0,
+                                    },
+                                    rgba(1.0, 1.0, 1.0, 0.85),
+                                );
+                            }
+
+                            self.draw_waveform(
+                                wf - 29.0 * s,
+                                hf * 0.5,
+                                s,
+                                media.is_playing,
+                                snap.anim_time_sec,
+                                accent,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let _ = self.dc_rt.EndDraw(None, None);
+
+            let dst = POINT {
+                x: snap.dst_x,
+                y: snap.dst_y,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst),
+                Some(&sz),
+                self.mem_dc,
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+
+        hits
+    }
+
+    fn draw_rounded_album_art(&self, rect: D2D_RECT_F, radius: f32, accent: D2D1_COLOR_F) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            if let Some(bmp) = &self.cached_art_bmp {
+                if let Ok(geo) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr) {
+                    let params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: rect,
+                        geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        ..Default::default()
+                    };
+                    self.dc_rt.PushLayer(&params, &self.layer);
+                    std::mem::ManuallyDrop::into_inner(params.geometricMask);
+
+                    self.dc_rt.DrawBitmap(
+                        bmp,
+                        Some(&rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                    self.dc_rt.PopLayer();
+                }
+            } else {
+                self.dc_rt
+                    .FillRoundedRectangle(&rr, self.set_brush(rgba(1.0, 1.0, 1.0, 0.08)));
+                self.draw_plain_text("♪", &self.fmt_idle, rect, accent);
+            }
+
+            self.dc_rt
+                .DrawRoundedRectangle(&rr, self.set_brush(rgba(1.0, 1.0, 1.0, 0.14)), 1.0, None);
+        }
+    }
+
+    fn draw_waveform(
+        &self,
+        left: f32,
+        cy: f32,
+        s: f32,
+        is_playing: bool,
+        t: f32,
+        accent: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            let color = if is_playing {
+                accent
+            } else {
+                rgba(accent.r, accent.g, accent.b, 0.38)
+            };
+            let brush = self.set_brush(color);
+            let env = [0.45f32, 0.78, 1.0, 0.78, 0.45];
+            let phases = [0.2f32, 1.5, 0.0, 2.3, 0.9];
+            let speeds = [6.4f32, 8.1, 7.2, 8.6, 6.1];
+            for i in 0..5 {
+                let norm = if is_playing {
+                    (0.24 + 0.76 * ((t * speeds[i] + phases[i]).sin() * 0.5 + 0.5)) * env[i]
+                } else {
+                    0.22 * env[i]
+                };
+                let bar_h = (14.0 * s * norm).max(2.0 * s);
+                let x = left + i as f32 * 3.8 * s;
+                let y = cy - bar_h * 0.5;
+                self.dc_rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + 2.0 * s,
+                            bottom: y + bar_h,
+                        },
+                        radiusX: 1.0 * s,
+                        radiusY: 1.0 * s,
+                    },
+                    brush,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for IslandRenderer {
+    fn drop(&mut self) {
+        self.release_surface();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::DirectWrite::DWRITE_FACTORY_TYPE_SHARED;
+
+    #[test]
+    fn long_lyrics_shrink_until_they_fit() {
+        let dw: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+        let text: Vec<u16> = "You will never dominate, domino when I see you fall"
+            .encode_utf16()
+            .collect();
+        for wrap in [true, false] {
+            let fmt = make_text_format(
+                &dw,
+                24.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                wrap,
+            )
+            .unwrap();
+            let layout = unsafe { dw.CreateTextLayout(&text, &fmt, 360.0, 48.0) }.unwrap();
+            fit_layout(&layout, &fmt, text.len() as u32, 360.0, 48.0);
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let mut lines = [DWRITE_LINE_METRICS::default(); 8];
+            let mut count = 0;
+            unsafe {
+                layout.GetMetrics(&mut metrics).unwrap();
+                layout.GetLineMetrics(Some(&mut lines), &mut count).unwrap();
+            }
+            assert!(metrics.height <= 48.5 && metrics.width <= 360.5, "wrap={wrap}");
+            assert!(lines[..count as usize].iter().all(|l| !l.isTrimmed.as_bool()));
+        }
+    }
+}

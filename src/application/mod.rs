@@ -1,0 +1,661 @@
+use crate::domain::lrc::{
+    detect_line_language, detect_song_language, estimate_word_timing, is_latin_romanization,
+    map_text_to_syllable_curve, parse_lrc, split_background,
+};
+use crate::domain::matching::{
+    drop_other_versions, has_missing_intro, match_track, rank_lyrics, same_timing,
+};
+use crate::domain::{
+    AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
+    LyricsRecord, LyricsSource, MediaAction, MediaSessionPort, MediaSource, MediaState, RomanizerPort,
+    SettingsPort, SongLanguage, StartupPort, TrackLyrics,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+fn is_spotify(media: &MediaState) -> bool {
+    media.source_app.to_ascii_lowercase().contains("spotify")
+}
+
+/// What was found online for one song.
+struct SongLyrics {
+    /// The best result of each source, most trusted first.
+    options: Vec<(LyricsRecord, Vec<LyricLine>)>,
+    /// Options already romanized; built only when shown.
+    built: HashMap<LyricsSource, Arc<TrackLyrics>>,
+}
+
+pub struct AppServices<
+    M: MediaSessionPort,
+    L: LyricsProviderPort,
+    R: RomanizerPort,
+    S: SettingsPort,
+    U: StartupPort,
+> {
+    media: M,
+    lyrics: L,
+    romanizer: R,
+    settings: S,
+    startup: U,
+    bridge: Box<dyn LyricsBridgePort>,
+    /// The last pushed track and what was built from it.
+    bridge_cache: Mutex<Option<(Arc<BridgeTrack>, Arc<TrackLyrics>)>>,
+    // ponytail: unbounded per-session HashMap cache; cap with LRU only if someone runs Spotybuds for months
+    lyrics_cache: Mutex<HashMap<String, SongLyrics>>,
+}
+
+impl<
+        M: MediaSessionPort,
+        L: LyricsProviderPort,
+        R: RomanizerPort,
+        S: SettingsPort,
+        U: StartupPort,
+    > AppServices<M, L, R, S, U>
+{
+    pub fn new(
+        media: M,
+        lyrics: L,
+        romanizer: R,
+        settings: S,
+        startup: U,
+        bridge: Box<dyn LyricsBridgePort>,
+    ) -> Self {
+        Self {
+            media,
+            lyrics,
+            romanizer,
+            settings,
+            startup,
+            bridge,
+            bridge_cache: Mutex::new(None),
+            lyrics_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        self.settings.load()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) {
+        self.settings.save(settings);
+    }
+
+    pub fn apply_startup(&self, enabled: bool) -> Result<(), String> {
+        self.startup.set_run_at_login(enabled)
+    }
+
+    pub fn warmup_romanizer(&self) {
+        let _ = self.romanizer.romanize("あ", SongLanguage::Ja);
+        self.lyrics.warmup();
+    }
+
+    pub fn poll_media(&self, source: MediaSource) -> Result<Option<MediaState>, String> {
+        let mut media = self.media.read_current_media(source)?;
+        if let Some(media) = media.as_mut() {
+            self.follow_spotify_clock(media);
+        }
+        Ok(media)
+    }
+
+    /// Replaces the Windows position with Spotify's own while it reports the same track.
+    fn follow_spotify_clock(&self, media: &mut MediaState) {
+        if !is_spotify(media) {
+            return;
+        }
+        let Some((clock, age_ms)) = self.bridge.clock() else {
+            return;
+        };
+        let same_track = match_track(
+            (&media.title, &media.artist, None),
+            (&clock.title, &clock.artist, 0.0),
+        )
+        .is_some_and(|(name_rank, _)| name_rank == 0);
+        if let (true, Some(position_ms)) = (same_track, clock.position_after(age_ms)) {
+            media.position_ms = if media.duration_ms > 0 {
+                position_ms.min(media.duration_ms)
+            } else {
+                position_ms
+            };
+            media.is_playing = clock.is_playing;
+        }
+    }
+
+    pub fn control_media(&self, action: MediaAction, source: MediaSource) -> Result<(), String> {
+        self.media.send_control(action, source)
+    }
+
+    /// Online lyrics for the track: from `choice` when that source has them, else the best one.
+    pub fn load_track_lyrics(
+        &self,
+        media: &MediaState,
+        choice: Option<LyricsSource>,
+    ) -> Result<Arc<TrackLyrics>, String> {
+        let key = media.track_key();
+        if let Some(cached) = self.show_cached(&key, choice) {
+            return Ok(cached);
+        }
+
+        let duration_sec = if media.duration_ms > 0 {
+            Some(media.duration_ms as f64 / 1000.0)
+        } else {
+            None
+        };
+
+        let candidates =
+            self.lyrics
+                .fetch(&media.title, &media.artist, &media.album, duration_sec)?;
+        let candidates = drop_other_versions(&media.title, candidates);
+        let song = SongLyrics {
+            options: rank_lyrics(&media.title, candidates, duration_sec),
+            built: HashMap::new(),
+        };
+        if let Ok(mut guard) = self.lyrics_cache.lock() {
+            guard.insert(key.clone(), song);
+        }
+        Ok(self.show_cached(&key, choice).unwrap_or_default())
+    }
+
+    /// `None` when the song has not been fetched yet.
+    fn show_cached(&self, key: &str, choice: Option<LyricsSource>) -> Option<Arc<TrackLyrics>> {
+        let (record, lines) = {
+            let cache = self.lyrics_cache.lock().ok()?;
+            let song = cache.get(key)?;
+            let chosen = song.options.iter().find(|(r, _)| Some(r.source) == choice);
+            let Some((record, lines)) = chosen.or_else(|| song.options.first()) else {
+                return Some(Arc::default());
+            };
+            if let Some(built) = song.built.get(&record.source) {
+                return Some(Arc::clone(built));
+            }
+            (record.clone(), lines.clone())
+        };
+        // Built unlocked: romanizing must not stall the poller.
+        let source = record.source;
+        let built = Arc::new(self.prepare_lyrics(record, lines));
+        if let Some(song) = self.lyrics_cache.lock().ok()?.get_mut(key) {
+            song.built.insert(source, Arc::clone(&built));
+        }
+        Some(built)
+    }
+
+    /// Every source that has lyrics for this track, in the order the user can cycle through.
+    pub fn lyrics_sources(&self, media: &MediaState) -> Vec<LyricsSource> {
+        let mut sources: Vec<LyricsSource> = self
+            .lyrics_cache
+            .lock()
+            .ok()
+            .and_then(|cache| {
+                let song = cache.get(&media.track_key())?;
+                Some(song.options.iter().map(|(r, _)| r.source).collect())
+            })
+            .unwrap_or_default();
+        if self.matching_bridge_track(media).is_some() {
+            sources.push(LyricsSource::Spotify);
+        }
+        sources
+    }
+
+    /// Lyrics Spotify pushed for exactly this track. `None` leaves the online providers in charge,
+    /// also when their timing agrees with Spotify's and they have real word timing or an intro
+    /// that Spotify skips. A source the user chose overrides that comparison.
+    pub fn bridge_lyrics(
+        &self,
+        media: &MediaState,
+        choice: Option<LyricsSource>,
+    ) -> Option<Arc<TrackLyrics>> {
+        let track = self.matching_bridge_track(media)?;
+        let built = self.build_bridge_lyrics(track)?;
+        if choice == Some(LyricsSource::Spotify) {
+            return Some(built);
+        }
+
+        let key = media.track_key();
+        let use_online = self.lyrics_cache.lock().ok().is_some_and(|cache| {
+            cache.get(&key).is_some_and(|song| {
+                if song.options.iter().any(|(r, _)| Some(r.source) == choice) {
+                    return true;
+                }
+                let best = song.options.first();
+                best.and_then(|(r, _)| song.built.get(&r.source))
+                    .is_some_and(|online| {
+                        same_timing(&online.lines, &built.lines)
+                            && (online.word_timed
+                                || has_missing_intro(&online.lines, &built.lines))
+                    })
+            })
+        });
+        (!use_online).then_some(built)
+    }
+
+    fn matching_bridge_track(&self, media: &MediaState) -> Option<Arc<BridgeTrack>> {
+        if !is_spotify(media) {
+            return None;
+        }
+        let track = self.bridge.latest()?;
+        let duration_sec = (media.duration_ms > 0).then(|| media.duration_ms as f64 / 1000.0);
+        let (name_rank, _) = match_track(
+            (&media.title, &media.artist, duration_sec),
+            (
+                &track.title,
+                &track.artist,
+                track.record.duration.unwrap_or(0.0),
+            ),
+        )?;
+        (name_rank == 0).then_some(track)
+    }
+
+    fn build_bridge_lyrics(&self, track: Arc<BridgeTrack>) -> Option<Arc<TrackLyrics>> {
+        let mut cache = self.bridge_cache.lock().ok()?;
+        if let Some((source, built)) = cache.as_ref() {
+            if Arc::ptr_eq(source, &track) {
+                return Some(Arc::clone(built));
+            }
+        }
+        let lines = parse_lrc(track.record.synced_lyrics.as_deref()?);
+        if lines.is_empty() {
+            return None;
+        }
+        let record = LyricsRecord {
+            source: LyricsSource::Spotify,
+            ..track.record.clone()
+        };
+        let built = Arc::new(self.prepare_lyrics(record, lines));
+        *cache = Some((track, Arc::clone(&built)));
+        Some(built)
+    }
+
+    /// Adds estimated word timing and romanization to a chosen record.
+    fn prepare_lyrics(&self, rec: LyricsRecord, mut lines: Vec<LyricLine>) -> TrackLyrics {
+        let word_timed = lines.iter().any(|l| !l.words.is_empty());
+        estimate_word_timing(&mut lines);
+        let combined: String = if !lines.is_empty() {
+            lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            rec.plain_lyrics.clone().unwrap_or_default()
+        };
+
+        let lang = detect_song_language(&combined);
+        split_background(&mut lines);
+        for line in &mut lines {
+            self.romanize_line(line, lang);
+            if let Some(background) = line.background.as_deref_mut() {
+                self.romanize_line(background, lang);
+            }
+        }
+
+        TrackLyrics {
+            source: Some(rec.source),
+            lines,
+            word_timed,
+            plain_lyrics: rec.plain_lyrics,
+            instrumental: rec.instrumental,
+            language: Some(lang),
+        }
+    }
+
+    fn romanize_line(&self, line: &mut LyricLine, song: SongLanguage) {
+        if line
+            .romanized_text
+            .as_deref()
+            .is_some_and(|r| !is_latin_romanization(r))
+        {
+            line.romanized_text = None;
+            line.romanized_words.clear();
+        }
+        let lang = detect_line_language(&line.text, song);
+        if lang == SongLanguage::Other {
+            return;
+        }
+        // Preserve human-curated x-roman from AMLL TTML; otherwise auto-romanize
+        if line.romanized_text.is_none() {
+            // Japanese kanji readings need the whole line, not one syllable at a time.
+            if line.words.len() >= 2 && lang != SongLanguage::Ja {
+                let mut any_changed = false;
+                let mut joined = String::new();
+                let mut rwords = Vec::with_capacity(line.words.len());
+                let original: Vec<u16> = line.text.encode_utf16().collect();
+                for w in &line.words {
+                    let piece = match self.romanizer.romanize(&w.text, lang) {
+                        Some(r) => {
+                            any_changed = true;
+                            r
+                        }
+                        None => w.text.trim().to_string(),
+                    };
+                    let trimmed = piece.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    // Korean timing is often per syllable, so only the lyric's own spaces
+                    // separate words. Chinese has none and needs one per syllable.
+                    let at = w.utf16_start as usize;
+                    let spaced = lang != SongLanguage::Ko
+                        || [at.checked_sub(1), Some(at)]
+                            .into_iter()
+                            .flatten()
+                            .any(|i| original.get(i) == Some(&u16::from(b' ')));
+                    if !joined.is_empty() && spaced {
+                        joined.push(' ');
+                    }
+                    let utf16_start = joined.encode_utf16().count() as u32;
+                    joined.push_str(trimmed);
+                    let utf16_len = trimmed.encode_utf16().count() as u32;
+                    rwords.push(LyricWord {
+                        text: trimmed.to_string(),
+                        start_ms: w.start_ms,
+                        end_ms: w.end_ms,
+                        utf16_start,
+                        utf16_len,
+                    });
+                }
+                if any_changed && !joined.is_empty() {
+                    line.romanized_text = Some(joined);
+                    line.romanized_words = rwords;
+                }
+            } else if let Some(rom) = self.romanizer.romanize(&line.text, lang) {
+                let rom_words = map_text_to_syllable_curve(
+                    &rom,
+                    &line.words,
+                    line.end_ms,
+                );
+                line.romanized_text = Some(rom);
+                line.romanized_words = rom_words;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::BridgeClock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct DummyMedia;
+    impl MediaSessionPort for DummyMedia {
+        fn read_current_media(&self, _source: MediaSource) -> Result<Option<MediaState>, String> {
+            Ok(None)
+        }
+        fn send_control(&self, _action: MediaAction, _source: MediaSource) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct DummyRomanizer;
+    impl RomanizerPort for DummyRomanizer {
+        fn romanize(&self, _text: &str, _lang: SongLanguage) -> Option<String> {
+            None
+        }
+    }
+
+    struct DummySettings;
+    impl SettingsPort for DummySettings {
+        fn load(&self) -> AppSettings {
+            AppSettings::default()
+        }
+        fn save(&self, _settings: &AppSettings) {}
+    }
+
+    struct DummyStartup;
+    impl StartupPort for DummyStartup {
+        fn set_run_at_login(&self, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DummyBridge(Option<Arc<BridgeTrack>>, Option<(BridgeClock, i64)>);
+    impl LyricsBridgePort for DummyBridge {
+        fn latest(&self) -> Option<Arc<BridgeTrack>> {
+            self.0.clone()
+        }
+        fn clock(&self) -> Option<(BridgeClock, i64)> {
+            self.1.clone()
+        }
+    }
+
+    struct FlakyLyricsProvider {
+        should_fail: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl LyricsProviderPort for FlakyLyricsProvider {
+        fn fetch(
+            &self,
+            _track_name: &str,
+            _artist_name: &str,
+            _album_name: &str,
+            _duration_sec: Option<f64>,
+        ) -> Result<Vec<LyricsRecord>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.should_fail.load(Ordering::SeqCst) {
+                Err("network error".into())
+            } else {
+                Ok(vec![LyricsRecord {
+                    duration: Some(180.0),
+                    synced_lyrics: Some("[00:01.00]Line one".into()),
+                    ..Default::default()
+                }])
+            }
+        }
+    }
+
+    #[test]
+    fn uses_pushed_lyrics_only_for_the_playing_spotify_track() {
+        let pushed = Arc::new(BridgeTrack {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            record: LyricsRecord {
+                duration: Some(180.0),
+                synced_lyrics: Some("[00:01.00]From Spotify".into()),
+                ..Default::default()
+            },
+        });
+        let services = AppServices::new(
+            DummyMedia,
+            FlakyLyricsProvider {
+                should_fail: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+            },
+            DummyRomanizer,
+            DummySettings,
+            DummyStartup,
+            Box::new(DummyBridge(Some(pushed), None)),
+        );
+        let mut media = MediaState {
+            title: "Song".into(),
+            artist: "Artist, Guest".into(),
+            album: "Album".into(),
+            is_playing: true,
+            position_ms: 0,
+            duration_ms: 180_000,
+            source_app: "Spotify.exe".into(),
+            album_art: None,
+        };
+
+        let first = services.bridge_lyrics(&media, None).unwrap();
+        assert_eq!(first.lines[0].text, "From Spotify");
+        assert!(Arc::ptr_eq(&first, &services.bridge_lyrics(&media, None).unwrap()));
+
+        media.title = "Another".into();
+        assert!(services.bridge_lyrics(&media, None).is_none());
+        media.title = "Song".into();
+        media.source_app = "chrome.exe".into();
+        assert!(services.bridge_lyrics(&media, None).is_none());
+    }
+
+    #[test]
+    fn word_timed_lyrics_replace_pushed_ones_only_when_timing_agrees() {
+        struct WordTimed;
+        impl LyricsProviderPort for WordTimed {
+            fn fetch(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> Result<Vec<LyricsRecord>, String> {
+                Ok(vec![LyricsRecord {
+                    word_lyrics: Some("[1000,900](1000,900,0)Same line".into()),
+                    ..Default::default()
+                }])
+            }
+        }
+        for (stamp, pushed_wins) in [("00:01.20", false), ("00:09.00", true)] {
+            let services = AppServices::new(
+                DummyMedia,
+                WordTimed,
+                DummyRomanizer,
+                DummySettings,
+                DummyStartup,
+                Box::new(DummyBridge(Some(Arc::new(BridgeTrack {
+                    title: "Song".into(),
+                    artist: "Artist".into(),
+                    record: LyricsRecord {
+                        synced_lyrics: Some(format!("[{stamp}]Same line")),
+                        ..Default::default()
+                    },
+                })), None)),
+            );
+            let media = MediaState {
+                title: "Song".into(),
+                artist: "Artist".into(),
+                album: String::new(),
+                is_playing: true,
+                position_ms: 0,
+                duration_ms: 180_000,
+                source_app: "Spotify.exe".into(),
+                album_art: None,
+            };
+            assert!(services.bridge_lyrics(&media, None).is_some());
+            services.load_track_lyrics(&media, None).unwrap();
+            assert_eq!(services.bridge_lyrics(&media, None).is_some(), pushed_wins);
+
+            // The user's choice wins over the comparison, both ways.
+            use LyricsSource::{Lrclib, Spotify};
+            assert_eq!(services.lyrics_sources(&media), vec![Lrclib, Spotify]);
+            assert!(services.bridge_lyrics(&media, Some(Lrclib)).is_none());
+            let pushed = services.bridge_lyrics(&media, Some(Spotify)).unwrap();
+            assert_eq!(pushed.source, Some(Spotify));
+        }
+    }
+
+    #[test]
+    fn replaces_non_latin_romanization_and_keeps_korean_word_spacing() {
+        struct Echo;
+        impl RomanizerPort for Echo {
+            fn romanize(&self, text: &str, lang: SongLanguage) -> Option<String> {
+                (lang == SongLanguage::Ko).then(|| "x".repeat(text.trim().chars().count()))
+            }
+        }
+        let services = AppServices::new(
+            DummyMedia,
+            FlakyLyricsProvider {
+                should_fail: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+            },
+            Echo,
+            DummySettings,
+            DummyStartup,
+            Box::new(DummyBridge::default()),
+        );
+        // A stray kana line must not stop the Korean line from being romanized.
+        let lines = crate::domain::lrc::parse_word_lyrics(
+            "[0,900](0,300,0)보(300,300,0)름 (600,300,0)밤\n[1000,500](1000,500,0)あ",
+            &[vec!["啵 ".into(), "楞 ".into(), "半".into()]],
+        );
+        let built = services.prepare_lyrics(LyricsRecord::default(), lines);
+        assert_eq!(built.lines[0].romanized_text.as_deref(), Some("xx x"));
+        assert_eq!(built.lines[0].romanized_words[1].utf16_start, 1);
+    }
+
+    #[test]
+    fn follows_spotify_clock_only_while_fresh_and_for_the_same_track() {
+        struct Playing;
+        impl MediaSessionPort for Playing {
+            fn read_current_media(&self, _: MediaSource) -> Result<Option<MediaState>, String> {
+                Ok(Some(MediaState {
+                    title: "Song".into(),
+                    artist: "Artist".into(),
+                    album: String::new(),
+                    is_playing: true,
+                    position_ms: 10_000,
+                    duration_ms: 180_000,
+                    source_app: "Spotify.exe".into(),
+                    album_art: None,
+                }))
+            }
+            fn send_control(&self, _: MediaAction, _: MediaSource) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        for (title, is_playing, age_ms, expected) in [
+            ("Song", true, 400, 9_400),
+            ("Song", false, 400, 9_000),
+            ("Song", true, 60_000, 10_000),
+            ("Another", true, 400, 10_000),
+        ] {
+            let clock = BridgeClock {
+                title: title.into(),
+                artist: "Artist".into(),
+                position_ms: 9_000,
+                is_playing,
+            };
+            let services = AppServices::new(
+                Playing,
+                FlakyLyricsProvider {
+                    should_fail: AtomicBool::new(false),
+                    calls: AtomicUsize::new(0),
+                },
+                DummyRomanizer,
+                DummySettings,
+                DummyStartup,
+                Box::new(DummyBridge(None, Some((clock, age_ms)))),
+            );
+            let media = services.poll_media(MediaSource::SpotifyOnly).unwrap().unwrap();
+            assert_eq!(media.position_ms, expected, "{title} {is_playing} {age_ms}");
+        }
+    }
+
+    #[test]
+    fn does_not_cache_when_lyrics_request_fails() {
+        let provider = FlakyLyricsProvider {
+            should_fail: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        };
+        let services = AppServices::new(
+            DummyMedia,
+            provider,
+            DummyRomanizer,
+            DummySettings,
+            DummyStartup,
+            Box::new(DummyBridge::default()),
+        );
+        let media = MediaState {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            is_playing: true,
+            position_ms: 0,
+            duration_ms: 180_000,
+            source_app: "Spotify.exe".into(),
+            album_art: None,
+        };
+
+        assert!(services.load_track_lyrics(&media, None).is_err());
+        assert_eq!(services.lyrics.calls.load(Ordering::SeqCst), 1);
+
+        services.lyrics.should_fail.store(false, Ordering::SeqCst);
+        let ok_res = services.load_track_lyrics(&media, None).unwrap();
+        assert_eq!(ok_res.lines.len(), 1);
+        assert_eq!(services.lyrics.calls.load(Ordering::SeqCst), 2);
+
+        let cached = services.load_track_lyrics(&media, None).unwrap();
+        assert_eq!(cached.lines.len(), 1);
+        assert_eq!(services.lyrics.calls.load(Ordering::SeqCst), 2);
+    }
+}

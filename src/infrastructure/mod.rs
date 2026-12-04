@@ -1,0 +1,12 @@
+pub mod amll_adapter;
+pub mod error_log;
+pub mod kugou_adapter;
+pub mod lrclib_adapter;
+pub mod netease_adapter;
+pub mod romanizer_adapter;
+pub mod settings_store;
+pub mod single_instance;
+pub mod smtc_adapter;
+pub mod spotify_bridge;
+pub mod startup_registry;
+pub mod update_check;
