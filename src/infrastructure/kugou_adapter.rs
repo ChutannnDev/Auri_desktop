@@ -184,6 +184,7 @@ impl LyricsProviderPort for KugouLyricsAdapter {
                 }
                 return Ok(vec![LyricsRecord {
                     track_name: Some(name),
+                    artist_name: Some(c.artists.clone()),
                     duration: (c.duration_sec > 0.0).then_some(c.duration_sec),
                     word_romaji: parse_krc_romaji(&krc),
                     word_lyrics: Some(krc),

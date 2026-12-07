@@ -88,18 +88,18 @@ Dependency rule points strictly inward: `domain` ← `application` ← `infrastr
 
 ## 6 · Spotify Bridge (optional)
 
-A [Spicetify](https://spicetify.app) extension (`spicetify/spotybuds.js`) posts Spotify's own line-synced lyrics for the playing track to `http://127.0.0.1:47921/lyrics`. The listener (`src/infrastructure/spotify_bridge.rs`) is bound to loopback and accepts only Spotify's web origin. While lyrics for the playing Spotify track have arrived, the whole island shows them, unless an online source whose line times agree with Spotify's has real word timing or an intro that Spotify skips; otherwise the online providers are used.
+A [Spicetify](https://spicetify.app) extension (`spicetify/auri.js`) posts Spotify's own line-synced lyrics for the playing track to `http://127.0.0.1:47921/lyrics`. The listener (`src/infrastructure/spotify_bridge.rs`) is bound to loopback and accepts only Spotify's web origin. While lyrics for the playing Spotify track have arrived, the whole island shows them, unless an online source whose line times agree with Spotify's has real word timing or an intro that Spotify skips; otherwise the online providers are used.
 
 The extension also posts Spotify's playback position to `/position` every second and on play/pause. While that is recent (3 s) and names the playing track, it replaces the position Windows reports.
 
 Install once (Spotify restarts). After updating the script, copy it again and run `spicetify apply`:
 
 ```powershell
-Copy-Item spicetify\spotybuds.js "$(Split-Path (spicetify -c))\Extensions\"
+Copy-Item spicetify\auri.js "$(Split-Path (spicetify -c))\Extensions\"
 ```
 
 ```powershell
-spicetify config extensions spotybuds.js
+spicetify config extensions auri.js
 ```
 
 ```powershell

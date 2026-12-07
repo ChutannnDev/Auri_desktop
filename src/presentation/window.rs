@@ -62,7 +62,30 @@ struct SharedBackendState {
     lyrics_choices: HashMap<String, LyricsSource>,
     /// Sources that have lyrics for the playing track, for Settings to cycle through.
     lyrics_sources: Vec<LyricsSource>,
+    /// Id of the newest lyrics request; only its result may change `lyrics`.
+    lyrics_request: u64,
     dirty: bool,
+}
+
+/// One job for the lyrics worker.
+struct LyricsRequest {
+    id: u64,
+    media: Arc<MediaState>,
+    choice: Option<LyricsSource>,
+    /// The track just started (or is retried), as opposed to a source change.
+    song_start: bool,
+}
+
+/// The newest queued request, so skipped tracks are never fetched. A song start that a
+/// later source change for the same track superseded still counts as one.
+fn newest_request(first: LyricsRequest, rx: &mpsc::Receiver<LyricsRequest>) -> LyricsRequest {
+    rx.try_iter().fold(first, |prev, next| {
+        let same_track = prev.media.track_key() == next.media.track_key();
+        LyricsRequest {
+            song_start: next.song_start || (same_track && prev.song_start),
+            ..next
+        }
+    })
 }
 
 impl Default for SharedBackendState {
@@ -79,6 +102,7 @@ impl Default for SharedBackendState {
             media_source: MediaSource::SpotifyOnly,
             lyrics_choices: HashMap::new(),
             lyrics_sources: Vec::new(),
+            lyrics_request: 0,
             dirty: true,
         }
     }
@@ -239,8 +263,10 @@ fn repaint_now(hwnd: HWND) {
             }
         }
 
-        // Adaptive timer: 15ms (~64Hz Windows tick) when animating/singing, 250ms when idle/paused
-        let is_animating = is_morphing || is_sliding || is_playing;
+        // Adaptive timer: 15ms (~64Hz Windows tick) while something moves smoothly (morph, slide,
+        // lyric sweep), 250ms otherwise; that still ticks the progress bar when no lyrics exist.
+        let is_sweeping = is_playing && !lyrics.lines.is_empty();
+        let is_animating = is_morphing || is_sliding || is_sweeping;
         let want_timer = if is_animating { 15 } else { 250 };
         if want_timer != ui.timer_ms {
             ui.timer_ms = want_timer;
@@ -667,7 +693,7 @@ where
         lyrics_sources: Vec::new(),
     }));
 
-    let (lyrics_tx, lyrics_rx) = mpsc::channel::<(Arc<MediaState>, Option<LyricsSource>)>();
+    let (lyrics_tx, lyrics_rx) = mpsc::channel::<LyricsRequest>();
     let (control_tx, control_rx) = mpsc::channel::<MediaAction>();
 
     unsafe {
@@ -811,11 +837,23 @@ where
                                         guard.dirty = true;
                                         wake = true;
                                         last_choice = choice;
-                                        let _ = lyrics_tx.send((Arc::clone(&m_arc), choice));
+                                        guard.lyrics_request += 1;
+                                        let _ = lyrics_tx.send(LyricsRequest {
+                                            id: guard.lyrics_request,
+                                            media: Arc::clone(&m_arc),
+                                            choice,
+                                            song_start: true,
+                                        });
                                     } else if last_choice != choice {
                                         // Already fetched: swap without a loading state.
                                         last_choice = choice;
-                                        let _ = lyrics_tx.send((Arc::clone(&m_arc), choice));
+                                        guard.lyrics_request += 1;
+                                        let _ = lyrics_tx.send(LyricsRequest {
+                                            id: guard.lyrics_request,
+                                            media: Arc::clone(&m_arc),
+                                            choice,
+                                            song_start: false,
+                                        });
                                     } else if was_none || playing_changed {
                                         wake = true;
                                     }
@@ -854,13 +892,14 @@ where
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
                 svc.warmup_romanizer();
-                while let Ok((media, choice)) = lyrics_rx.recv() {
-                    let req_key = media.track_key();
-                    let outcome = svc.load_track_lyrics(&media, choice);
+                while let Ok(first) = lyrics_rx.recv() {
+                    let req = newest_request(first, &lyrics_rx);
+                    let req_key = req.media.track_key();
+                    let outcome = svc.load_track_lyrics(&req.media, req.choice, req.song_start);
                     let mut updated = false;
                     {
                         let mut guard = st.lock().unwrap();
-                        if guard.track_key == req_key {
+                        if guard.lyrics_request == req.id && guard.track_key == req_key {
                             guard.loading_lyrics = false;
                             guard.dirty = true;
                             updated = true;
@@ -965,4 +1004,53 @@ where
     }
 
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: u64, title: &str, song_start: bool) -> LyricsRequest {
+        LyricsRequest {
+            id,
+            media: Arc::new(MediaState {
+                title: title.into(),
+                artist: "Artist".into(),
+                album: String::new(),
+                is_playing: true,
+                position_ms: 0,
+                duration_ms: 0,
+                source_app: "Spotify.exe".into(),
+                album_art: None,
+            }),
+            choice: None,
+            song_start,
+        }
+    }
+
+    #[test]
+    fn worker_handles_only_the_newest_request() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(request(2, "B", true)).unwrap();
+        tx.send(request(3, "C", true)).unwrap();
+        let req = newest_request(request(1, "A", true), &rx);
+        assert_eq!((req.id, req.media.title.as_str()), (3, "C"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn source_change_keeps_choice_and_song_start_of_same_track() {
+        let (tx, rx) = mpsc::channel();
+        let mut change = request(2, "A", false);
+        change.choice = Some(LyricsSource::Lrclib);
+        tx.send(change).unwrap();
+        let req = newest_request(request(1, "A", true), &rx);
+        assert_eq!(req.choice, Some(LyricsSource::Lrclib));
+        assert!(req.song_start);
+
+        // A different track's start does not leak into the next track's source change.
+        tx.send(request(4, "B", false)).unwrap();
+        assert!(!newest_request(request(3, "A", true), &rx).song_start);
+    }
 }

@@ -40,7 +40,7 @@ Auri automatically reads playback via Windows SMTC and fetches synced karaoke ly
 
 ### Option 2: With Spicetify (Optional Bridge)
 
-If you use **Spicetify** (with Spotify lyrics or Spicy Lyrics), you can install the lightweight bridge extension so Auri receives live lyrics and exact playback timing directly from Spotify.
+If you use **Spicetify**, you can install the lightweight bridge extension so Auri receives Spotify's own line-synced lyrics and exact playback timing directly from Spotify. It does not read lyrics from other Spicetify extensions such as Spicy Lyrics.
 
 1. Copy [`spicetify/auri.js`](spicetify/auri.js) into your Spicetify extensions folder:
    ```powershell

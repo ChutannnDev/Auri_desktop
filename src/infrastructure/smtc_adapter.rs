@@ -3,7 +3,7 @@ use crate::domain::{
 };
 use image::imageops::FilterType;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::Interface;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession,
@@ -13,15 +13,41 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::{DataReader, IInputStream};
 
+/// A track without art is checked again this often (players may send the thumbnail late).
+const MISSING_ART_RETRY: Duration = Duration::from_secs(3);
+
 pub struct WindowsSmtcAdapter {
-    // ponytail: single-entry cache keyed by "artist::title"
-    art_cache: Mutex<(String, Option<Arc<AlbumArt>>)>,
+    // ponytail: single-entry cache keyed by "artist::title", with when it was last read
+    art_cache: Mutex<(String, Option<Arc<AlbumArt>>, Option<Instant>)>,
+    /// Created once; asking Windows for it on every poll is a cross-process round trip.
+    manager: Mutex<Option<GlobalSystemMediaTransportControlsSessionManager>>,
 }
 
 impl WindowsSmtcAdapter {
     pub fn new() -> Self {
         Self {
-            art_cache: Mutex::new((String::new(), None)),
+            art_cache: Mutex::new((String::new(), None, None)),
+            manager: Mutex::new(None),
+        }
+    }
+
+    fn manager(&self) -> Result<GlobalSystemMediaTransportControlsSessionManager, String> {
+        let mut guard = self.manager.lock().map_err(|_| "SMTC manager lock poisoned")?;
+        if let Some(m) = guard.as_ref() {
+            return Ok(m.clone());
+        }
+        let m = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .map_err(|e| format!("SMTC RequestAsync failed: {e}"))?
+            .get()
+            .map_err(|e| format!("SMTC manager await failed: {e}"))?;
+        *guard = Some(m.clone());
+        Ok(m)
+    }
+
+    /// Drops the cached manager so the next poll asks Windows again (e.g. after an error).
+    fn reset_manager(&self) {
+        if let Ok(mut guard) = self.manager.lock() {
+            *guard = None;
         }
     }
 
@@ -31,43 +57,54 @@ impl WindowsSmtcAdapter {
         props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
     ) -> Option<Arc<AlbumArt>> {
         if let Ok(guard) = self.art_cache.lock() {
-            if guard.0 == cache_key && guard.1.is_some() {
+            let recently_missing = guard.2.is_some_and(|t| t.elapsed() < MISSING_ART_RETRY);
+            if guard.0 == cache_key && (guard.1.is_some() || recently_missing) {
                 return guard.1.as_ref().map(Arc::clone);
             }
         }
 
         let loaded = read_and_decode_album_art(props);
-        if loaded.is_some() {
-            if let Ok(mut guard) = self.art_cache.lock() {
-                *guard = (cache_key.to_string(), loaded.as_ref().map(Arc::clone));
-            }
+        if let Ok(mut guard) = self.art_cache.lock() {
+            *guard = (cache_key.to_string(), loaded.as_ref().map(Arc::clone), Some(Instant::now()));
         }
         loaded
     }
 }
 
+/// Spotify while it plays; otherwise (any-player mode) whichever player is playing, then a
+/// paused Spotify, then the session Windows calls current.
 fn pick_session(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     source: MediaSource,
 ) -> Option<GlobalSystemMediaTransportControlsSession> {
+    let mut spotify = None;
+    let mut other_playing = None;
     if let Ok(sessions) = manager.GetSessions() {
-        let count = sessions.Size().unwrap_or(0);
-        for i in 0..count {
-            if let Ok(session) = sessions.GetAt(i) {
-                let app_id = session
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if app_id.contains("spotify") {
+        for session in sessions {
+            let app_id = session
+                .SourceAppUserModelId()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let playing = session
+                .GetPlaybackInfo()
+                .and_then(|info| info.PlaybackStatus())
+                .is_ok_and(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+            if app_id.contains("spotify") {
+                if playing {
                     return Some(session);
                 }
+                spotify.get_or_insert(session);
+            } else if playing && other_playing.is_none() {
+                other_playing = Some(session);
             }
         }
     }
 
     match source {
-        MediaSource::SpotifyOnly => None,
-        MediaSource::AnyPlayer => manager.GetCurrentSession().ok(),
+        MediaSource::SpotifyOnly => spotify,
+        MediaSource::AnyPlayer => other_playing
+            .or(spotify)
+            .or_else(|| manager.GetCurrentSession().ok()),
     }
 }
 
@@ -350,14 +387,13 @@ fn read_and_decode_album_art(
     }))
 }
 
-impl MediaSessionPort for WindowsSmtcAdapter {
-    fn read_current_media(&self, source: MediaSource) -> Result<Option<MediaState>, String> {
-        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .map_err(|e| format!("SMTC RequestAsync failed: {e}"))?
-            .get()
-            .map_err(|e| format!("SMTC manager await failed: {e}"))?;
-
-        let Some(session) = pick_session(&manager, source) else {
+impl WindowsSmtcAdapter {
+    fn read_with_manager(
+        &self,
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+        source: MediaSource,
+    ) -> Result<Option<MediaState>, String> {
+        let Some(session) = pick_session(manager, source) else {
             return Ok(None);
         };
 
@@ -415,11 +451,19 @@ impl MediaSessionPort for WindowsSmtcAdapter {
         }))
     }
 
+}
+
+impl MediaSessionPort for WindowsSmtcAdapter {
+    fn read_current_media(&self, source: MediaSource) -> Result<Option<MediaState>, String> {
+        let result = self.read_with_manager(&self.manager()?, source);
+        if result.is_err() {
+            self.reset_manager();
+        }
+        result
+    }
+
     fn send_control(&self, action: MediaAction, source: MediaSource) -> Result<(), String> {
-        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .map_err(|e| format!("SMTC RequestAsync failed: {e}"))?
-            .get()
-            .map_err(|e| format!("SMTC manager await failed: {e}"))?;
+        let manager = self.manager()?;
 
         let Some(session) = pick_session(&manager, source) else {
             return Err("No active media session".into());

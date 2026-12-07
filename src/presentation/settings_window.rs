@@ -1,7 +1,8 @@
 use crate::domain::{
-    AccentMode, AppSettings, ExpandTrigger, HorizontalAlign, LyricsSource, MediaSource, RomajiMode,
-    ACCENT_PRESETS, FONT_MAX_PX, FONT_MIN_PX, OFFSET_STEP_MS, OPACITY_MAX_PCT, OPACITY_MIN_PCT,
-    OPACITY_STEP_PCT, SCALE_MAX_PCT, SCALE_MIN_PCT, SCALE_STEP_PCT,
+    AccentMode, AppSettings, BgEffect, ExpandTrigger, HorizontalAlign, KaraokeEffect,
+    LyricsSource, MediaSource, PillStyle, PlayerLayout, RomajiMode, ACCENT_PRESETS, FONT_MAX_PX,
+    FONT_MIN_PX, OFFSET_STEP_MS, OPACITY_MAX_PCT, OPACITY_MIN_PCT, OPACITY_STEP_PCT, SCALE_MAX_PCT,
+    SCALE_MIN_PCT, SCALE_STEP_PCT,
 };
 use crate::presentation::monitors::get_monitor;
 use crate::presentation::renderer::{make_text_format, rgba};
@@ -60,28 +61,41 @@ impl SettingsTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropdownId {
+    ExpandTrigger,
+    Position,
+    BgEffect,
+    PlayerLayout,
+    PillStyle,
+    RomajiMode,
+    KaraokeEffect,
+    LyricsSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsAction {
     Close,
     QuitApp,
     SelectTab(SettingsTab),
+    ToggleDropdown(DropdownId),
     ToggleStartup,
-    CycleExpandTrigger,
+    SetExpandTrigger(ExpandTrigger),
     ToggleHideIdle,
     ToggleClickThrough,
     PrevMonitor,
     NextMonitor,
-    CyclePosition,
+    SetPosition(HorizontalAlign),
     ScaleMinus,
     ScalePlus,
     OpacityMinus,
     OpacityPlus,
     ToggleAlbumAccent,
     SelectFixedAccent(usize),
-    CycleBgEffect,
-    CyclePlayerLayout,
-    CyclePillStyle,
-    CycleRomaji,
-    CycleKaraokeEffect,
+    SetBgEffect(BgEffect),
+    SetPlayerLayout(PlayerLayout),
+    SetPillStyle(PillStyle),
+    SetRomaji(RomajiMode),
+    SetKaraokeEffect(KaraokeEffect),
     FontMinus,
     FontPlus,
     GlobalOffsetMinus,
@@ -90,8 +104,7 @@ enum SettingsAction {
     SongOffsetMinus,
     SongOffsetPlus,
     SongOffsetReset,
-    NextLyricsSource,
-    AutoLyricsSource,
+    SetLyricsSource(Option<LyricsSource>),
     SetSourceSpotify,
     SetSourceAny,
 }
@@ -132,6 +145,7 @@ struct SettingsWinController {
     shared: Arc<Mutex<SettingsSharedState>>,
     callbacks: SettingsCallbacks,
     tab: SettingsTab,
+    open_dropdown: Option<DropdownId>,
     hovered: Option<SettingsAction>,
     hits: Vec<SettingsHit>,
     scale: f32,
@@ -306,6 +320,7 @@ pub fn open_or_focus_settings(
                 shared,
                 callbacks,
                 tab: SettingsTab::Behavior,
+                open_dropdown: None,
                 hovered: None,
                 hits: Vec::new(),
                 scale: s,
@@ -404,6 +419,190 @@ impl SettingsWinController {
             bottom: rect.bottom,
             action,
         });
+    }
+
+    fn draw_dropdown_btn(
+        &mut self,
+        rect: D2D_RECT_F,
+        label: &str,
+        id: DropdownId,
+        accent: D2D1_COLOR_F,
+        open_anchor: &mut Option<(DropdownId, D2D_RECT_F)>,
+    ) {
+        let s = self.scale;
+        let act = SettingsAction::ToggleDropdown(id);
+        let is_open = self.open_dropdown == Some(id);
+        let hov = self.hovered == Some(act);
+        let bg = if is_open {
+            rgba(accent.r, accent.g, accent.b, 0.24)
+        } else if hov {
+            rgba(1.0, 1.0, 1.0, 0.15)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.09)
+        };
+        let border = if is_open {
+            rgba(accent.r, accent.g, accent.b, 0.85)
+        } else if hov {
+            rgba(1.0, 1.0, 1.0, 0.28)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.16)
+        };
+        let r = 8.0 * s;
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.dc_rt.FillRoundedRectangle(&rr, self.set_brush(bg));
+            self.dc_rt
+                .DrawRoundedRectangle(&rr, self.set_brush(border), 1.0, None);
+        }
+        self.draw_text(
+            label,
+            &self.fmt_label,
+            D2D_RECT_F {
+                left: rect.left + 10.0 * s,
+                top: rect.top,
+                right: rect.right - 20.0 * s,
+                bottom: rect.bottom,
+            },
+            rgba(1.0, 1.0, 1.0, 0.95),
+        );
+        self.draw_text(
+            if is_open { "▴" } else { "▾" },
+            &self.fmt_val,
+            D2D_RECT_F {
+                left: rect.right - 20.0 * s,
+                top: rect.top,
+                right: rect.right - 4.0 * s,
+                bottom: rect.bottom,
+            },
+            rgba(1.0, 1.0, 1.0, 0.72),
+        );
+        self.hits.push(SettingsHit {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            action: act,
+        });
+        if is_open {
+            *open_anchor = Some((id, rect));
+        }
+    }
+
+    fn draw_dropdown_popup(
+        &mut self,
+        anchor: D2D_RECT_F,
+        items: &[(String, SettingsAction, bool)],
+        hf: f32,
+        accent: D2D1_COLOR_F,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let s = self.scale;
+        let item_h = 28.0 * s;
+        let pad = 4.0 * s;
+        let menu_h = items.len() as f32 * item_h + pad * 2.0;
+        let menu_w = (anchor.right - anchor.left).max(128.0 * s);
+        let left = anchor.right - menu_w;
+        let right = anchor.right;
+
+        // Open downward by default; flip upward if it would overflow bottom of window
+        let top = if anchor.bottom + 4.0 * s + menu_h <= hf - 10.0 * s {
+            anchor.bottom + 4.0 * s
+        } else {
+            (anchor.top - 4.0 * s - menu_h).max(48.0 * s)
+        };
+        let bottom = top + menu_h;
+
+        let menu_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            radiusX: 10.0 * s,
+            radiusY: 10.0 * s,
+        };
+        unsafe {
+            self.dc_rt.FillRoundedRectangle(
+                &menu_rr,
+                self.set_brush(rgba(0.085, 0.090, 0.120, 0.99)),
+            );
+            self.dc_rt.DrawRoundedRectangle(
+                &menu_rr,
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.22)),
+                1.0,
+                None,
+            );
+        }
+
+        for (idx, (label, act, selected)) in items.iter().enumerate() {
+            let iy = top + pad + idx as f32 * item_h;
+            let item_rect = D2D_RECT_F {
+                left: left + pad,
+                top: iy,
+                right: right - pad,
+                bottom: iy + item_h,
+            };
+            let hov = self.hovered == Some(*act);
+            if *selected || hov {
+                let bg = if *selected {
+                    rgba(accent.r, accent.g, accent.b, if hov { 0.42 } else { 0.30 })
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.12)
+                };
+                unsafe {
+                    self.dc_rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: item_rect,
+                            radiusX: 6.0 * s,
+                            radiusY: 6.0 * s,
+                        },
+                        self.set_brush(bg),
+                    );
+                }
+            }
+            self.draw_text(
+                label,
+                &self.fmt_label,
+                D2D_RECT_F {
+                    left: item_rect.left + 8.0 * s,
+                    top: item_rect.top,
+                    right: item_rect.right - 18.0 * s,
+                    bottom: item_rect.bottom,
+                },
+                if *selected {
+                    rgba(1.0, 1.0, 1.0, 0.98)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.84)
+                },
+            );
+            if *selected {
+                self.draw_text(
+                    "✓",
+                    &self.fmt_val,
+                    D2D_RECT_F {
+                        left: item_rect.right - 18.0 * s,
+                        top: item_rect.top,
+                        right: item_rect.right - 2.0 * s,
+                        bottom: item_rect.bottom,
+                    },
+                    rgba(1.0, 1.0, 1.0, 0.96),
+                );
+            }
+            self.hits.push(SettingsHit {
+                left: item_rect.left,
+                top: item_rect.top,
+                right: item_rect.right,
+                bottom: item_rect.bottom,
+                action: *act,
+            });
+        }
     }
 
     fn paint(&mut self, hdc: windows::Win32::Graphics::Gdi::HDC, w: i32, h: i32) {
@@ -573,6 +772,7 @@ impl SettingsWinController {
             let cr = wf - 18.0 * s;
             let mut y = 58.0 * s;
             let row_h = 44.0 * s;
+            let mut open_anchor: Option<(DropdownId, D2D_RECT_F)> = None;
 
             match self.tab {
                 SettingsTab::Behavior => {
@@ -591,18 +791,18 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 90.0 * s, "Expand trigger");
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 120.0 * s, "Expand trigger");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
-                            left: cr - 84.0 * s,
+                            left: cr - 110.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
                         settings.expand_trigger.label(),
-                        SettingsAction::CycleExpandTrigger,
-                        true,
+                        DropdownId::ExpandTrigger,
                         accent,
+                        &mut open_anchor,
                     );
                     y += row_h;
 
@@ -663,18 +863,18 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 100.0 * s, "Position");
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 140.0 * s, "Position");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
-                            left: cr - 120.0 * s,
+                            left: cr - 134.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
                         settings.island_position.label(),
-                        SettingsAction::CyclePosition,
-                        true,
+                        DropdownId::Position,
                         accent,
+                        &mut open_anchor,
                     );
                     y += a_row_h;
 
@@ -700,23 +900,23 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 110.0 * s, "Background style");
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 140.0 * s, "Background style");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
-                            left: cr - 104.0 * s,
+                            left: cr - 134.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
                         settings.bg_effect.label(),
-                        SettingsAction::CycleBgEffect,
-                        true,
+                        DropdownId::BgEffect,
                         accent,
+                        &mut open_anchor,
                     );
                     y += a_row_h;
 
                     self.draw_row_label(cl, y, cr - 140.0 * s, "Player layout");
-                    self.draw_pill_btn(
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 134.0 * s,
                             top: y + 4.0 * s,
@@ -724,24 +924,24 @@ impl SettingsWinController {
                             bottom: y + 30.0 * s,
                         },
                         settings.player_layout.label(),
-                        SettingsAction::CyclePlayerLayout,
-                        true,
+                        DropdownId::PlayerLayout,
                         accent,
+                        &mut open_anchor,
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 120.0 * s, "Closed pill");
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 140.0 * s, "Closed pill");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
-                            left: cr - 112.0 * s,
+                            left: cr - 134.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
                         settings.pill_style.label(),
-                        SettingsAction::CyclePillStyle,
-                        true,
+                        DropdownId::PillStyle,
                         accent,
+                        &mut open_anchor,
                     );
                     y += a_row_h;
 
@@ -796,33 +996,33 @@ impl SettingsWinController {
                     }
                 }
                 SettingsTab::Lyrics => {
-                    self.draw_row_label(cl, y, cr - 100.0 * s, "Romanization");
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 130.0 * s, "Romanization");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
-                            left: cr - 84.0 * s,
+                            left: cr - 120.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
                         settings.romaji_mode.label(),
-                        SettingsAction::CycleRomaji,
-                        settings.romaji_mode != RomajiMode::Original,
+                        DropdownId::RomajiMode,
                         accent,
+                        &mut open_anchor,
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 100.0 * s, "Karaoke effect");
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 130.0 * s, "Karaoke effect");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
-                            left: cr - 84.0 * s,
+                            left: cr - 120.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
                         settings.karaoke_effect.label(),
-                        SettingsAction::CycleKaraokeEffect,
-                        true,
+                        DropdownId::KaraokeEffect,
                         accent,
+                        &mut open_anchor,
                     );
                     y += row_h;
 
@@ -889,41 +1089,24 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    let source_lbl = match shown_source {
-                        Some(source) => format!("Wrong lyrics? Now: {}", source.label()),
-                        None => "Wrong lyrics? (none found)".to_string(),
+                    let chosen_source = settings.lyrics_choices.get(&track_key).copied();
+                    let source_btn_lbl = match (chosen_source, shown_source) {
+                        (Some(src), _) => src.label().to_string(),
+                        (None, Some(src)) => format!("Auto ({})", src.label()),
+                        (None, None) => "Auto".to_string(),
                     };
-                    self.draw_row_label(cl, y, cr - 150.0 * s, &source_lbl);
-                    let position = sources.iter().position(|x| Some(*x) == shown_source);
-                    let next_lbl = match position {
-                        Some(i) if sources.len() > 1 => {
-                            format!("Try next ({}/{})", i + 1, sources.len())
-                        }
-                        _ => "No other".to_string(),
-                    };
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 150.0 * s, "Lyrics source");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 144.0 * s,
-                            top: y + 4.0 * s,
-                            right: cr - 48.0 * s,
-                            bottom: y + 30.0 * s,
-                        },
-                        &next_lbl,
-                        SettingsAction::NextLyricsSource,
-                        false,
-                        accent,
-                    );
-                    self.draw_pill_btn(
-                        D2D_RECT_F {
-                            left: cr - 42.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
-                        "Auto",
-                        SettingsAction::AutoLyricsSource,
-                        !settings.lyrics_choices.contains_key(&track_key),
+                        &source_btn_lbl,
+                        DropdownId::LyricsSource,
                         accent,
+                        &mut open_anchor,
                     );
                 }
                 SettingsTab::Source => {
@@ -977,6 +1160,123 @@ impl SettingsWinController {
                         rgba(1.0, 1.0, 1.0, 0.48),
                     );
                 }
+            }
+
+            // Draw open dropdown menu on top of all rows
+            if let Some((dd, anchor)) = open_anchor {
+                let items: Vec<(String, SettingsAction, bool)> = match dd {
+                    DropdownId::ExpandTrigger => [ExpandTrigger::Hover, ExpandTrigger::Click]
+                        .into_iter()
+                        .map(|v| {
+                            (
+                                v.label().to_string(),
+                                SettingsAction::SetExpandTrigger(v),
+                                settings.expand_trigger == v,
+                            )
+                        })
+                        .collect(),
+                    DropdownId::Position => [
+                        HorizontalAlign::Left,
+                        HorizontalAlign::Center,
+                        HorizontalAlign::Right,
+                        HorizontalAlign::BottomLeft,
+                        HorizontalAlign::BottomCenter,
+                        HorizontalAlign::BottomRight,
+                    ]
+                    .into_iter()
+                    .map(|v| {
+                        (
+                            v.label().to_string(),
+                            SettingsAction::SetPosition(v),
+                            settings.island_position == v,
+                        )
+                    })
+                    .collect(),
+                    DropdownId::BgEffect => [
+                        BgEffect::Animated,
+                        BgEffect::AlbumMesh,
+                        BgEffect::Ambient,
+                        BgEffect::Solid,
+                    ]
+                    .into_iter()
+                    .map(|v| {
+                        (
+                            v.label().to_string(),
+                            SettingsAction::SetBgEffect(v),
+                            settings.bg_effect == v,
+                        )
+                    })
+                    .collect(),
+                    DropdownId::PlayerLayout => [
+                        PlayerLayout::SideBySide,
+                        PlayerLayout::Classic,
+                        PlayerLayout::LyricsBar,
+                    ]
+                    .into_iter()
+                    .map(|v| {
+                        (
+                            v.label().to_string(),
+                            SettingsAction::SetPlayerLayout(v),
+                            settings.player_layout == v,
+                        )
+                    })
+                    .collect(),
+                    DropdownId::PillStyle => [PillStyle::Lyrics, PillStyle::MinimalArt]
+                        .into_iter()
+                        .map(|v| {
+                            (
+                                v.label().to_string(),
+                                SettingsAction::SetPillStyle(v),
+                                settings.pill_style == v,
+                            )
+                        })
+                        .collect(),
+                    DropdownId::RomajiMode => [
+                        RomajiMode::Both,
+                        RomajiMode::Romaji,
+                        RomajiMode::Original,
+                    ]
+                    .into_iter()
+                    .map(|v| {
+                        (
+                            v.label().to_string(),
+                            SettingsAction::SetRomaji(v),
+                            settings.romaji_mode == v,
+                        )
+                    })
+                    .collect(),
+                    DropdownId::KaraokeEffect => [
+                        KaraokeEffect::Glow,
+                        KaraokeEffect::Sweep,
+                        KaraokeEffect::Fade,
+                    ]
+                    .into_iter()
+                    .map(|v| {
+                        (
+                            v.label().to_string(),
+                            SettingsAction::SetKaraokeEffect(v),
+                            settings.karaoke_effect == v,
+                        )
+                    })
+                    .collect(),
+                    DropdownId::LyricsSource => {
+                        let chosen = settings.lyrics_choices.get(&track_key).copied();
+                        let mut list = vec![(
+                            "Auto".to_string(),
+                            SettingsAction::SetLyricsSource(None),
+                            chosen.is_none(),
+                        )];
+                        for src in &sources {
+                            list.push((
+                                src.label().to_string(),
+                                SettingsAction::SetLyricsSource(Some(*src)),
+                                chosen == Some(*src),
+                            ));
+                        }
+                        list
+                    }
+                };
+                self.draw_dropdown_popup(anchor, &items, hf, accent);
             }
 
             let _ = self.dc_rt.EndDraw(None, None);
@@ -1071,7 +1371,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut changed = false;
             SETTINGS_WIN.with(|c| {
                 if let Some(win) = c.borrow_mut().as_mut() {
-                    let next = win.hits.iter().find(|h| h.contains(x, y)).map(|h| h.action);
+                    let next = win.hits.iter().rev().find(|h| h.contains(x, y)).map(|h| h.action);
                     if next != win.hovered {
                         win.hovered = next;
                         changed = true;
@@ -1100,7 +1400,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let Some(win) = b.as_mut() else {
                     return Outcome::None;
                 };
-                if let Some(hit) = win.hits.iter().find(|h| h.contains(x, y)) {
+                if let Some(hit) = win.hits.iter().rev().find(|h| h.contains(x, y)) {
                     let act = hit.action;
                     if act == SettingsAction::Close {
                         return Outcome::Close;
@@ -1110,29 +1410,35 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if let SettingsAction::SelectTab(tab) = act {
                         win.tab = tab;
+                        win.open_dropdown = None;
+                        return Outcome::Repaint(win.island_hwnd, false);
+                    }
+                    if let SettingsAction::ToggleDropdown(dd) = act {
+                        win.open_dropdown = if win.open_dropdown == Some(dd) {
+                            None
+                        } else {
+                            Some(dd)
+                        };
                         return Outcome::Repaint(win.island_hwnd, false);
                     }
                     if act == SettingsAction::ToggleClickThrough {
+                        win.open_dropdown = None;
                         return Outcome::Repaint(win.island_hwnd, true);
                     }
 
+                    win.open_dropdown = None;
                     let mut startup_change: Option<bool> = None;
                     let saved_copy = {
                         let mut g = win.shared.lock().unwrap();
                         let track_key = g.current_track_key.clone();
-                        let shown_source = g.current_lyrics_source;
-                        let sources = g.lyrics_sources.clone();
                         let s = &mut g.settings;
                         match act {
                             SettingsAction::ToggleStartup => {
                                 s.start_with_windows = !s.start_with_windows;
                                 startup_change = Some(s.start_with_windows);
                             }
-                            SettingsAction::CycleExpandTrigger => {
-                                s.expand_trigger = match s.expand_trigger {
-                                    ExpandTrigger::Hover => ExpandTrigger::Click,
-                                    ExpandTrigger::Click => ExpandTrigger::Hover,
-                                };
+                            SettingsAction::SetExpandTrigger(v) => {
+                                s.expand_trigger = v;
                             }
                             SettingsAction::ToggleHideIdle => {
                                 s.hide_when_idle = !s.hide_when_idle;
@@ -1149,15 +1455,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                     s.monitor_index = (s.monitor_index + 1) % count;
                                 }
                             }
-                            SettingsAction::CyclePosition => {
-                                s.island_position = match s.island_position {
-                                    HorizontalAlign::Left => HorizontalAlign::Center,
-                                    HorizontalAlign::Center => HorizontalAlign::Right,
-                                    HorizontalAlign::Right => HorizontalAlign::BottomLeft,
-                HorizontalAlign::BottomLeft => HorizontalAlign::BottomCenter,
-                HorizontalAlign::BottomCenter => HorizontalAlign::BottomRight,
-                HorizontalAlign::BottomRight => HorizontalAlign::Left,
-                                };
+                            SettingsAction::SetPosition(v) => {
+                                s.island_position = v;
                             }
                             SettingsAction::ScaleMinus => {
                                 s.island_scale_pct = s
@@ -1191,20 +1490,20 @@ unsafe extern "system" fn settings_wnd_proc(
                                     s.accent_mode = AccentMode::Fixed(*rgb);
                                 }
                             }
-                            SettingsAction::CycleBgEffect => {
-                                s.bg_effect = s.bg_effect.cycle();
+                            SettingsAction::SetBgEffect(v) => {
+                                s.bg_effect = v;
                             }
-                            SettingsAction::CyclePlayerLayout => {
-                                s.player_layout = s.player_layout.cycle();
+                            SettingsAction::SetPlayerLayout(v) => {
+                                s.player_layout = v;
                             }
-                            SettingsAction::CyclePillStyle => {
-                                s.pill_style = s.pill_style.cycle();
+                            SettingsAction::SetPillStyle(v) => {
+                                s.pill_style = v;
                             }
-                            SettingsAction::CycleRomaji => {
-                                s.romaji_mode = s.romaji_mode.cycle();
+                            SettingsAction::SetRomaji(v) => {
+                                s.romaji_mode = v;
                             }
-                            SettingsAction::CycleKaraokeEffect => {
-                                s.karaoke_effect = s.karaoke_effect.cycle();
+                            SettingsAction::SetKaraokeEffect(v) => {
+                                s.karaoke_effect = v;
                             }
                             SettingsAction::FontMinus => {
                                 s.lyrics_font_px = s
@@ -1236,11 +1535,17 @@ unsafe extern "system" fn settings_wnd_proc(
                             SettingsAction::SongOffsetReset => {
                                 s.song_offsets.remove(&track_key);
                             }
-                            SettingsAction::NextLyricsSource => {
-                                s.choose_next_lyrics_source(&track_key, shown_source, &sources);
-                            }
-                            SettingsAction::AutoLyricsSource => {
-                                s.lyrics_choices.remove(&track_key);
+                            SettingsAction::SetLyricsSource(src) => {
+                                if !track_key.is_empty() {
+                                    match src {
+                                        Some(chosen) => {
+                                            s.lyrics_choices.insert(track_key, chosen);
+                                        }
+                                        None => {
+                                            s.lyrics_choices.remove(&track_key);
+                                        }
+                                    }
+                                }
                             }
                             SettingsAction::SetSourceSpotify => {
                                 s.media_source = MediaSource::SpotifyOnly;
@@ -1257,6 +1562,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         (win.callbacks.apply_startup)(enabled);
                     }
                     (win.callbacks.save_settings)(&saved_copy);
+                    return Outcome::Repaint(win.island_hwnd, false);
+                }
+
+                if win.open_dropdown.is_some() {
+                    win.open_dropdown = None;
                     return Outcome::Repaint(win.island_hwnd, false);
                 }
 

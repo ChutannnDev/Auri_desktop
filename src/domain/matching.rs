@@ -29,6 +29,99 @@ fn primary_artist(artist: &str) -> &str {
     artist.split([',', '、', '&']).next().unwrap_or("").trim()
 }
 
+/// Video/upload tags that are not part of a song title.
+const TITLE_NOISE: [&str; 16] = [
+    "official", "video", "audio", "lyric", "lyrics", "visualizer", "mv", "m/v", "hd", "hq",
+    "4k", "1080p", "720p", "explicit", "clean", "live",
+];
+const AUDIO_EXTENSIONS: [&str; 9] =
+    [".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".wma", ".alac"];
+
+/// True when a bracketed part like `(Official Music Video)` only describes the upload.
+fn is_noise_group(inner: &str) -> bool {
+    let words: Vec<String> = inner
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '|')
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    !words.is_empty()
+        && words.iter().any(|w| TITLE_NOISE.contains(&w.as_str()) && w != "live")
+        && words.iter().all(|w| {
+            TITLE_NOISE.contains(&w.as_str())
+                || ["music", "the", "with", "version", "full", "remastered"].contains(&w.as_str())
+        })
+}
+
+fn strip_noise_groups(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut rest = title;
+    while let Some(open) = rest.find(['(', '[', '【']) {
+        let close_char = match rest[open..].chars().next() {
+            Some('(') => ')',
+            Some('[') => ']',
+            _ => '】',
+        };
+        let open_len = rest[open..].chars().next().map_or(1, char::len_utf8);
+        let Some(close) = rest[open + open_len..].find(close_char) else {
+            break;
+        };
+        let inner = &rest[open + open_len..open + open_len + close];
+        let end = open + open_len + close + close_char.len_utf8();
+        out.push_str(&rest[..open]);
+        if !is_noise_group(inner) {
+            out.push_str(&rest[open..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `ArtistVEVO`, `Artist - Topic` and `Artist Official` are channel names, not artists.
+fn clean_channel_artist(artist: &str) -> String {
+    let mut a = artist.trim();
+    for suffix in [" - Topic", "VEVO", " Official", " official"] {
+        if let Some(stripped) = a.strip_suffix(suffix) {
+            a = stripped.trim();
+        }
+    }
+    a.to_string()
+}
+
+/// Cleans what browsers and local players report: upload tags in the title, channel names as
+/// artist, `Artist - Song` titles, and file names like `01 - Artist - Song.mp3`.
+pub fn clean_media_metadata(title: &str, artist: &str) -> (String, String) {
+    let mut title = title.trim().to_string();
+    let lower = title.to_ascii_lowercase();
+    if let Some(ext) = AUDIO_EXTENSIONS.iter().find(|e| lower.ends_with(*e)) {
+        title.truncate(title.len() - ext.len());
+        // Leading track number: `01 - `, `01. `, `1 `.
+        let digits = title.chars().take_while(char::is_ascii_digit).count();
+        if (1..=3).contains(&digits) {
+            let after = title[digits..].trim_start_matches([' ', '.', '-', '_']);
+            if !after.is_empty() {
+                title = after.to_string();
+            }
+        }
+        title = title.replace('_', " ");
+    }
+    let mut title = strip_noise_groups(&title);
+    let mut artist = clean_channel_artist(artist);
+
+    if let Some((left, right)) = title.split_once(" - ").or_else(|| title.split_once(" – ")) {
+        let (left, right) = (left.trim().to_string(), right.trim().to_string());
+        if !left.is_empty() && !right.is_empty() {
+            if artist.is_empty() {
+                artist = left;
+                title = right;
+            } else if names_match(&left, &artist) {
+                title = right;
+            }
+        }
+    }
+    (title, artist)
+}
+
 /// `(title, artist)` with featured-artist noise removed.
 pub fn search_query_parts<'a>(title: &'a str, artist: &'a str) -> (&'a str, &'a str) {
     (strip_feat_suffix(title), primary_artist(artist))
@@ -81,9 +174,71 @@ pub fn language_version(title: &str) -> Option<SongLanguage> {
         .map(|(language, _)| *language)
 }
 
-/// A language release shares its name and length with the original, but not its words.
+/// Words that name another take of a song: a cover (an AI one too) or an edit. Many keep the
+/// name, and covers sung over the original backing track keep its length, but none keep its
+/// vocal timing.
+const EDIT_MARKERS: [&[&str]; 13] = [
+    &["ai"],
+    &["cover"],
+    &["sped", "up"],
+    &["speed", "up"],
+    &["slowed"],
+    &["nightcore"],
+    &["remix"],
+    &["live"],
+    &["acoustic"],
+    &["instrumental"],
+    &["inst"],
+    &["off", "vocal"],
+    &["karaoke"],
+];
+
+/// The edits a title names, as indexes into `EDIT_MARKERS`. Only bracketed parts and what
+/// follows ` - ` describe an edit: `Live Forever` is a song, `Song (Live)` is an edit of one.
+/// Credits like `(feat. AI)` name artists, not edits.
+fn edits(title: &str) -> Vec<usize> {
+    let lower = title.to_lowercase();
+    let mut notes: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    for c in lower.chars() {
+        match c {
+            '(' | '[' | '\u{FF08}' | '\u{3010}' => {
+                depth += 1;
+                notes.push(String::new());
+            }
+            ')' | ']' | '\u{FF09}' | '\u{3011}' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => notes.last_mut().into_iter().for_each(|n| n.push(c)),
+            _ => {}
+        }
+    }
+    for dash in [" - ", " \u{2013} "] {
+        if let Some((_, after)) = lower.split_once(dash) {
+            notes.push(after.to_string());
+        }
+    }
+    let mut found = Vec::new();
+    for note in &notes {
+        let words: Vec<&str> = note
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.first().is_some_and(|w| ["feat", "ft", "featuring", "with", "prod"].contains(w)) {
+            continue;
+        }
+        found.extend(
+            (0..EDIT_MARKERS.len())
+                .filter(|&i| words.windows(EDIT_MARKERS[i].len()).any(|w| w == EDIT_MARKERS[i])),
+        );
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// A language release shares its name and length with the original, but not its words; a cover
+/// or an edit shares the words, but not their timing.
 pub fn same_version(a: &str, b: &str) -> bool {
-    language_version(a) == language_version(b)
+    language_version(a) == language_version(b) && edits(a) == edits(b)
 }
 
 /// The script the lyrics are mostly written in.
@@ -321,11 +476,16 @@ fn word_detail(lines: &[LyricLine]) -> (usize, usize) {
     )
 }
 
+/// No full song is this short: lyrics for a recording this long are for a preview clip, which
+/// a player that reports no duration would otherwise accept.
+const SNIPPET_MAX_SEC: f64 = 30.0;
+
 /// The best candidate of each source, most trusted first: the right title, then timing (real
 /// word timing that other sources do not contradict), then the
 /// word splitting that sweeps best.
 pub fn rank_lyrics(
     title: &str,
+    artist: &str,
     records: Vec<LyricsRecord>,
     target_duration: Option<f64>,
 ) -> Vec<(LyricsRecord, Vec<LyricLine>)> {
@@ -333,6 +493,7 @@ pub fn rank_lyrics(
         .into_iter()
         .filter(|r| match (target_duration, r.duration) {
             (Some(target), Some(dur)) if dur > 0.0 => (target - dur).abs() <= 4.0,
+            (None, Some(dur)) if dur > 0.0 => dur >= SNIPPET_MAX_SEC,
             _ => true,
         })
         .map(|record| {
@@ -370,6 +531,9 @@ pub fn rank_lyrics(
             || c.record.track_name.as_deref().is_none_or(|name| {
                 names_match(strip_feat_suffix(title), strip_feat_suffix(name))
             });
+        // Another artist's upload of the title is a cover unless another source confirms it.
+        let credited = support[i] > 0
+            || c.record.artist_name.as_deref().is_none_or(|name| names_match(primary_artist(artist), name));
         let (split_lines, piece_quality) = word_detail(&c.lines);
         // Mostly whole-line stamps are line timing, whatever the format says.
         let word_timed = split_lines > 5;
@@ -383,6 +547,7 @@ pub fn rank_lyrics(
             right_title,
             !contradicted,
             word_timed,
+            credited,
             !is_templated(c),
             support[i],
             piece_quality,
@@ -417,7 +582,7 @@ mod tests {
         records: Vec<LyricsRecord>,
         target_duration: Option<f64>,
     ) -> Option<(LyricsRecord, Vec<LyricLine>)> {
-        rank_lyrics("Song", records, target_duration).into_iter().next()
+        rank_lyrics("Song", "Artist", records, target_duration).into_iter().next()
     }
 
     fn lrc(source: LyricsSource, shift_sec: u32) -> LyricsRecord {
@@ -590,6 +755,75 @@ mod tests {
 
         let target = ("RUDE!", "Hearts2Hearts", None);
         assert!(match_track(target, ("RUDE! (Japanese Ver.)", "Hearts2Hearts", 0.0)).is_none());
+    }
+
+    #[test]
+    fn rejects_covers_and_edits_the_player_is_not_playing() {
+        for other in [
+            "ICONIC HEART\u{FF08}AI\u{FF09}",
+            "ICONIC HEART (Cover Hearts2Hearts)",
+            "ICONIC HEART (Sped Up)",
+            "ICONIC HEART - Slowed + Reverb",
+            "ICONIC HEART (Speed Up Ver.)",
+            "ICONIC HEART [Instrumental]",
+            "ICONIC HEART (Live at Tokyo Dome)",
+            "ICONIC HEART (Inverness Remix)",
+        ] {
+            assert!(!same_version("ICONIC HEART", other), "{other}");
+            assert!(same_version(other, other), "{other}");
+        }
+        // Words in the name itself, and credits, are not edits.
+        assert!(same_version("Live Forever", "Live Forever"));
+        assert!(same_version("Song (feat. AI)", "Song"));
+        assert!(same_version("Cover Me", "Cover Me (feat. Someone)"));
+        assert!(match_track(("Looks Can Kill", "IVE", None), ("Looks Can Kill (Sped Up)", "IVE", 0.0)).is_none());
+
+        let named = |name: &str| LyricsRecord {
+            track_name: Some(name.into()),
+            ..lrc(LyricsSource::Netease, 0)
+        };
+        let kept = drop_other_versions("Song", vec![named("Song\u{FF08}AI\u{FF09}"), named("Song")]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].track_name.as_deref(), Some("Song"));
+    }
+
+    #[test]
+    fn drops_preview_clips_when_the_player_reports_no_length() {
+        let clip = LyricsRecord {
+            duration: Some(19.0),
+            ..yrc(LyricsSource::Kugou, 0)
+        };
+        let full = lrc(LyricsSource::Lrclib, 0);
+        let (rec, _) = pick_best_lyrics(vec![clip, full], None).unwrap();
+        assert_eq!(rec.source, LyricsSource::Lrclib);
+    }
+
+    #[test]
+    fn prefers_the_artists_own_lyrics_over_an_unconfirmed_upload_by_someone_else() {
+        let by = |artist: &str, source, shift| LyricsRecord {
+            artist_name: Some(artist.into()),
+            ..lrc(source, shift)
+        };
+        // Neither is confirmed by the other: the upload credited to someone else loses.
+        let records = vec![by("Uploader", LyricsSource::Netease, 5), by("Artist", LyricsSource::Lrclib, 0)];
+        let (rec, _) = pick_best_lyrics(records, Some(200.0)).unwrap();
+        assert_eq!(rec.source, LyricsSource::Lrclib);
+        // Confirmed by another source, a differently written artist name still counts.
+        let records = vec![by("Uploader", LyricsSource::Netease, 0), by("Artist", LyricsSource::Lrclib, 0)];
+        let (rec, _) = pick_best_lyrics(records, Some(200.0)).unwrap();
+        assert_eq!(rec.source, LyricsSource::Netease);
+    }
+
+    #[test]
+    fn cleans_youtube_and_file_metadata() {
+        let c = |t: &str, a: &str| clean_media_metadata(t, a);
+        assert_eq!(c("Pony - Ginuwine (Official Music Video) [4K]", "GinuwineVEVO").0, "Pony - Ginuwine");
+        assert_eq!(c("Ginuwine - Pony (Official Video)", "GinuwineVEVO"), ("Pony".into(), "Ginuwine".into()));
+        assert_eq!(c("Pony", "Ginuwine - Topic"), ("Pony".into(), "Ginuwine".into()));
+        assert_eq!(c("01 - Ginuwine - Pony.mp3", ""), ("Pony".into(), "Ginuwine".into()));
+        assert_eq!(c("Song (Live at Wembley)", "A"), ("Song (Live at Wembley)".into(), "A".into()));
+        assert_eq!(c("Song (feat. B) [Lyrics]", "A").0, "Song (feat. B)");
+        assert_eq!(c("Blink - 182", "Band").0, "Blink - 182");
     }
 
     #[test]

@@ -303,6 +303,9 @@ pub struct LyricsRecord {
     /// The title the lyrics were made for, when the source says.
     #[serde(default)]
     pub track_name: Option<String>,
+    /// Who the source credits the song to, when it says.
+    #[serde(default)]
+    pub artist_name: Option<String>,
     pub duration: Option<f64>,
     #[serde(default)]
     pub instrumental: bool,
@@ -467,11 +470,17 @@ impl AppSettings {
         self
     }
 
+    #[cfg(test)]
     pub fn from_json_str(raw: &str) -> Self {
+        Self::try_from_json_str(raw).unwrap_or_default()
+    }
+
+    /// `None` when the text is not valid settings JSON.
+    pub fn try_from_json_str(raw: &str) -> Option<Self> {
         // Notepad and PowerShell may save a BOM, which would otherwise reset every setting.
         serde_json::from_str::<Self>(raw.trim_start_matches('\u{feff}'))
-            .unwrap_or_default()
-            .clamped()
+            .ok()
+            .map(Self::clamped)
     }
 
     pub fn adjust_offset(&mut self, delta_ms: i64) {
@@ -525,6 +534,34 @@ impl AppSettings {
     }
 }
 
+/// After the reported position stays the same this long during playback, the player is
+/// treated as not reporting progress.
+const STALL_MS: i64 = 1500;
+
+/// Keeps lyrics moving for players that report a frozen position (or none) while playing.
+#[derive(Debug, Default)]
+pub struct StallClock {
+    /// Track, last reported position, and when that position was first seen.
+    last: Option<(String, i64, i64)>,
+}
+
+impl StallClock {
+    /// The position to show, given the player's `reported_ms` at wall-clock `now_ms`.
+    pub fn position(&mut self, track: &str, reported_ms: i64, duration_ms: i64, playing: bool, now_ms: i64) -> i64 {
+        let fresh = !matches!(&self.last, Some((t, p, _)) if t == track && *p == reported_ms);
+        if fresh || !playing {
+            self.last = Some((track.to_string(), reported_ms, now_ms));
+            return reported_ms;
+        }
+        let since = self.last.as_ref().map_or(0, |l| now_ms - l.2);
+        if since < STALL_MS {
+            return reported_ms;
+        }
+        let pos = reported_ms + since;
+        if duration_ms > 0 { pos.min(duration_ms) } else { pos }
+    }
+}
+
 pub fn interpolate_position_ms(
     base_pos_ms: i64,
     duration_ms: i64,
@@ -570,6 +607,19 @@ pub trait LyricsProviderPort: Send + Sync + 'static {
         album_name: &str,
         duration_sec: Option<f64>,
     ) -> Result<Vec<LyricsRecord>, String>;
+
+    /// Like `fetch`, plus whether every source answered. A partial result is shown but
+    /// fetched again the next time the song starts.
+    fn fetch_all(
+        &self,
+        track_name: &str,
+        artist_name: &str,
+        album_name: &str,
+        duration_sec: Option<f64>,
+    ) -> Result<(Vec<LyricsRecord>, bool), String> {
+        self.fetch(track_name, artist_name, album_name, duration_sec)
+            .map(|records| (records, true))
+    }
 }
 
 /// Lyrics pushed by Spotify itself for the track it is playing.
@@ -629,6 +679,19 @@ pub trait StartupPort: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_clock_advances_a_frozen_position() {
+        let mut c = StallClock::default();
+        assert_eq!(c.position("t", 5000, 0, true, 0), 5000);
+        assert_eq!(c.position("t", 5000, 0, true, 1000), 5000);
+        assert_eq!(c.position("t", 5000, 0, true, 4000), 9000);
+        // A real update (seek) resyncs; pausing holds; a new track restarts.
+        assert_eq!(c.position("t", 20000, 0, true, 4500), 20000);
+        assert_eq!(c.position("t", 20000, 0, false, 9000), 20000);
+        assert_eq!(c.position("u", 0, 3000, true, 9000), 0);
+        assert_eq!(c.position("u", 0, 3000, true, 20000), 3000);
+    }
 
     #[test]
     fn interpolates_and_clamps_playback_position() {
