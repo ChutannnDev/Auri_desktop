@@ -16,7 +16,7 @@ Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebV
 
 - **Live Karaoke Lyrics**: Word-by-word and syllable-synced karaoke highlight with customizable effects (**Glow**, **Sweep**, **Fade**).
 - **Offline Romanization**: Automatic offline Romaji (Japanese), Romanized Korean, and Pinyin (Chinese) — switchable between **Original (`文`)**, **Romaji only (`A`)**, and **Both (`文A`)**.
-- **Living Album-Art UI**: Smoothly morphing top-bezel island with **Animated** rotating album-cover background, **Album Match**, **Ambient**, or **Solid** styles, plus selectable **Player layouts** and **Closed pill** modes.
+- **Living Album-Art UI**: Smoothly morphing island with **Animated** rotating album-cover background, **Ambient**, or **Solid** styles, **Top / Bottom / Floating** (draggable) positioning, selectable **Player layouts**, and **Closed pill** modes.
 - **Zero-Focus Overlay**: Stays always-on-top without stealing keyboard focus (`WS_EX_NOACTIVATE`), with manual click-through lock (`Ctrl+Alt+L`), system tray menu, multi-monitor & per-monitor DPI support, and optional start with Windows.
 - **Multi-Source Lyrics**: Works out of the box with **AMLL TTML DB**, **LRCLIB**, **NetEase**, and **Kugou** — or pairs with an optional **Spicetify** bridge.
 
@@ -76,7 +76,9 @@ cargo test
 
 ## Controls & Shortcuts
 
-- **Hover or click pill**: Expand / collapse the island (configurable in **Settings → Behavior**).
+- **Click or hover pill**: Expand / collapse the island (default: **Click**, configurable in **Settings → Behavior**).
+- **Drag island (Floating mode)**: Click and drag to reposition anywhere across monitors.
+- **Click progress bar**: Seek playback directly from the expanded island.
 - **`Ctrl + Alt + L`**: Toggle click-through lock (**Locked** / **Clickable**), persisted across restarts.
 - **`文` / `A` / `文A` button**: Cycle **Original**, **Romaji only**, and **Both**.
 - **System tray icon**: Open **Settings**, toggle **Click-through**, or **Quit Auri**.

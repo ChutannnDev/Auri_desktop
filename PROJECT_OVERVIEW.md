@@ -1,4 +1,4 @@
-# Spotybuds — Project Overview
+# Auri — Project Overview
 
 > Ultra-lightweight native Windows Dynamic Island for **Spotify synced lyrics** (with offline JP/KR/ZH romanization) and upcoming **realtime video subtitles/captions**, inspired by **Komo Island's** layout and built in **Pure Rust (Win32 + Direct2D + DirectWrite)** so it runs effortlessly even on a 2010 PC.
 
@@ -19,7 +19,7 @@
 
 ## 2 · Island UI & Layout (Komo-Inspired)
 
-Spotybuds adopts the **Komo Island** spatial model while staying strictly focused on **Music + Lyrics** (and later **Video Subtitles**):
+Auri adopts the **Komo Island** spatial model while staying strictly focused on **Music + Lyrics** (and later **Video Subtitles**):
 
 ### Closed Pill (Top-Center)
 - **Idle Pill (`210 × 40`)**: Minimal obsidian capsule with pulsing status dot and brand label.
@@ -50,7 +50,7 @@ Planned next major milestone after finalizing the Komo-style Music UI:
 
 Built for **minimum RAM, minimum CPU, and instant startup** on low-end / 2010-era Windows hardware:
 - **Language & UI**: Pure Rust + **Win32 + Direct2D + DirectWrite** (`UpdateLayeredWindow`, zero WebView2, zero Chromium, zero Node.js, zero `tokio`).
-- **Footprint**: ~**4.3 MB** standalone `.exe`, ~**8–15 MB RAM**, adaptive **30fps** (playing) / **4fps** (idle/paused) render timer.
+- **Footprint**: ~**5 MB** standalone `.exe`, ~**8–15 MB RAM**, adaptive **15 ms** (playing/animating) / **250 ms** (idle/paused) render timer using CPU software Direct2D (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`).
 
 ### Layer Structure (`src/`)
 Dependency rule points strictly inward: `domain` ← `application` ← `infrastructure` & `presentation`.
@@ -67,7 +67,7 @@ Dependency rule points strictly inward: `domain` ← `application` ← `infrastr
 ## 5 · Data & Storage
 
 ### Settings File
-- **Path**: `%APPDATA%\Spotybuds\settings.json`
+- **Path**: `%APPDATA%\Auri\settings.json`
 - **Owner**: `src/infrastructure/settings_store.rs` (parsed into `AppSettings` in `src/domain/mod.rs`).
 
 ### Settings Keys
@@ -114,9 +114,9 @@ spicetify apply
 # Run unit tests (LRC parser, language detection, position interpolation, JP/KR/ZH romanization)
 cargo test
 
-# Build optimized standalone executable (~4.3 MB)
+# Build optimized standalone executable (~5 MB)
 cargo build --release
 
-# Launch Spotybuds
-.\target\release\spotybuds.exe
+# Launch Auri
+.\target\release\auri.exe
 ```
