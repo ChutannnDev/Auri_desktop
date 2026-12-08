@@ -6,19 +6,19 @@
 
 *Live lyrics and real-time subtitles, docked to your desktop.*
 
-An ultra-lightweight, native Windows Dynamic Island overlay for realtime Spotify karaoke lyrics with offline Japanese, Korean, and Chinese romanization.
+An ultra-lightweight, native Windows Dynamic Island overlay for realtime Spotify & media karaoke lyrics with offline Japanese, Korean, and Chinese romanization.
 
-Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebView2, no Node.js, and no async runtime. Ships as a single ~5 MB standalone executable.
+Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebView2, no Node.js, and no async runtime. Ships as a single ~5.3 MB standalone executable.
 
 ---
 
 ## Features
 
-- **Live Karaoke Lyrics**: Word-by-word and syllable-synced karaoke highlight with customizable effects (**Glow**, **Sweep**, **Fade**).
+- **Live Karaoke Lyrics**: Word-by-word and syllable-synced karaoke highlight with customizable effects (**Glow**, **Sweep**, **Fade**), interlude dots, backing vocals, and global + per-song timing offsets.
 - **Offline Romanization**: Automatic offline Romaji (Japanese), Romanized Korean, and Pinyin (Chinese) — switchable between **Original (`文`)**, **Romaji only (`A`)**, and **Both (`文A`)**.
-- **Living Album-Art UI**: Smoothly morphing island with **Animated** rotating album-cover background, **Ambient**, or **Solid** styles, **Top / Bottom / Floating** (draggable) positioning, selectable **Player layouts**, and **Closed pill** modes.
-- **Zero-Focus Overlay**: Stays always-on-top without stealing keyboard focus (`WS_EX_NOACTIVATE`), with manual click-through lock (`Ctrl+Alt+L`), system tray menu, multi-monitor & per-monitor DPI support, and optional start with Windows.
-- **Multi-Source Lyrics**: Works out of the box with **AMLL TTML DB**, **LRCLIB**, **NetEase**, and **Kugou** — or pairs with an optional **Spicetify** bridge.
+- **Living Album-Art UI**: Smoothly morphing island with **Animated** rotating album-cover background, **Ambient**, or **Solid** styles, **Top / Bottom / Floating** (draggable) positioning, selectable **Player layouts**, **Closed pill** modes, and interactive progress-bar seeking.
+- **Zero-Focus Overlay**: Stays always-on-top without stealing keyboard focus (`WS_EX_NOACTIVATE`), with manual click-through lock (`Ctrl+Alt+L`), system tray menu, multi-monitor & per-monitor DPI support, and flexible **Startup** modes (**Off**, **On Windows**, or **When media plays**).
+- **Multi-Source Lyrics**: Prioritizes Spotify's own synced lyrics via the optional **Spicetify** bridge, and queries **AMLL TTML DB**, **Kugou**, **NetEase**, **QQ Music**, **LRCLIB**, and **Musixmatch** in parallel with automatic accuracy/timing ranking and per-song source selection.
 
 > **Fullscreen Note:** Auri stays visible over Borderless Fullscreen apps and games. Exclusive Fullscreen games draw directly to the display and are unsupported — switch games to **Borderless Fullscreen** to keep the island visible.
 
@@ -26,21 +26,25 @@ Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebV
 
 ## Installation
 
-### Option 1: Without Spicetify (Standalone — Default)
+### Option 1: Installer (Recommended)
+
+1. Download `AuriSetup-1.1.0.exe` from Releases (or `dist\AuriSetup-1.1.0.exe`).
+2. Run the installer — if **Spicetify** is installed, it offers to automatically copy `spicetify\auri.js` and run `spicetify apply`.
+3. Launch **Auri** and play a song in **Spotify** (or enable **Any media player** in **Settings → Source**).
+
+### Option 2: Standalone Executable (Without Spicetify)
 
 No Spotify mods or login required.
 
-1. Download `AuriSetup.exe` (or standalone `auri.exe`) from Releases, or build from source below.
+1. Download standalone `auri.exe` or build from source below.
 2. Launch **Auri** — it sits quietly at the top of your screen and in the Windows system tray.
 3. Play a song in **Spotify** (or enable **Any media player** in **Settings → Source**).
 
-Auri automatically reads playback via Windows SMTC and fetches synced karaoke lyrics from AMLL TTML DB, LRCLIB, NetEase, and Kugou.
+Auri reads playback via Windows SMTC and fetches synced karaoke lyrics from **AMLL TTML DB**, **Kugou**, **NetEase**, **QQ Music**, **LRCLIB**, and **Musixmatch**.
 
----
+### Option 3: Manual Spicetify Bridge Setup
 
-### Option 2: With Spicetify (Optional Bridge)
-
-If you use **Spicetify**, you can install the lightweight bridge extension so Auri receives Spotify's own line-synced lyrics and exact playback timing directly from Spotify. It does not read lyrics from other Spicetify extensions such as Spicy Lyrics.
+If you install the standalone `.exe` and want Spotify's own synced lyrics and exact playback clock directly from Spotify:
 
 1. Copy [`spicetify/auri.js`](spicetify/auri.js) into your Spicetify extensions folder:
    ```powershell
@@ -51,7 +55,7 @@ If you use **Spicetify**, you can install the lightweight bridge extension so Au
    spicetify config extensions auri.js
    spicetify apply
    ```
-3. Launch `auri.exe`. When Spotify + Spicetify are running, Auri automatically uses the live bridge and falls back to built-in sources whenever the bridge is inactive.
+3. Launch `auri.exe`. When Spotify + Spicetify are running, Auri prioritizes the live Spotify bridge and falls back to online sources whenever needed.
 
 ---
 
@@ -61,7 +65,7 @@ If you use **Spicetify**, you can install the lightweight bridge extension so Au
 
 ```powershell
 git clone <your-repo-url>
-cd auri
+cd Auri_desktop
 cargo build --release
 ```
 
@@ -74,11 +78,15 @@ cargo test
 
 ---
 
-## Controls & Shortcuts
+## Startup & Controls
 
+- **Startup modes** (**Settings → Behavior → Startup**):
+  - **Off**: Manual launch only.
+  - **On Windows**: Launches Auri immediately at Windows login.
+  - **When media plays**: Runs a lightweight headless background watcher (`auri.exe --watch`, no window or tray icon) that launches Auri whenever Spotify opens or media starts playing while Auri is not running.
 - **Click or hover pill**: Expand / collapse the island (default: **Click**, configurable in **Settings → Behavior**).
 - **Drag island (Floating mode)**: Click and drag to reposition anywhere across monitors.
-- **Click progress bar**: Seek playback directly from the expanded island.
+- **Click or drag progress bar**: Seek playback directly from the expanded island.
 - **`Ctrl + Alt + L`**: Toggle click-through lock (**Locked** / **Clickable**), persisted across restarts.
 - **`文` / `A` / `文A` button**: Cycle **Original**, **Romaji only**, and **Both**.
 - **System tray icon**: Open **Settings**, toggle **Click-through**, or **Quit Auri**.
