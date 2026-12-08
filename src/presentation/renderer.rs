@@ -83,6 +83,8 @@ pub struct RenderSnapshot<'a> {
     pub dst_y: i32,
     pub lyric_slide_px: f32,
     pub hovered_action: Option<UiAction>,
+    pub show_tooltip: bool,
+    pub seeking: bool,
     pub anim_time_sec: f32,
 }
 
@@ -181,6 +183,7 @@ pub struct IslandRenderer {
     cached_scale: f32,
     cached_font_px: u32,
     fmt_idle: IDWriteTextFormat,
+    fmt_tooltip: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
     fmt_artist: IDWriteTextFormat,
     fmt_pill_lyric: IDWriteTextFormat,
@@ -239,6 +242,14 @@ impl IslandRenderer {
                 &dwrite_factory,
                 12.0 * s,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let fmt_tooltip = make_text_format(
+                &dwrite_factory,
+                9.5 * s,
+                DWRITE_FONT_WEIGHT_REGULAR,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
@@ -325,6 +336,7 @@ impl IslandRenderer {
                 cached_scale: s,
                 cached_font_px: font_px,
                 fmt_idle,
+                fmt_tooltip,
                 fmt_title,
                 fmt_artist,
                 fmt_pill_lyric,
@@ -412,6 +424,16 @@ impl IslandRenderer {
         }
         if let Ok(f) = make_text_format(
             &self.dwrite_factory,
+            9.5 * scale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) {
+            self.fmt_tooltip = f;
+        }
+        if let Ok(f) = make_text_format(
+            &self.dwrite_factory,
             15.0 * scale,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -430,9 +452,11 @@ impl IslandRenderer {
         ) {
             self.fmt_artist = f;
         }
+        let pill_lyric_px = (font_px as f32 * (13.0 / 16.0)).clamp(7.0, 26.0);
+        let pill_romaji_px = (font_px as f32 * (10.5 / 16.0)).clamp(6.0, 20.0);
         if let Ok(f) = make_text_format(
             &self.dwrite_factory,
-            13.0 * scale,
+            pill_lyric_px * scale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -442,7 +466,7 @@ impl IslandRenderer {
         }
         if let Ok(f) = make_text_format(
             &self.dwrite_factory,
-            10.5 * scale,
+            pill_romaji_px * scale,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -462,7 +486,7 @@ impl IslandRenderer {
         }
         if let Ok(f) = make_text_format(
             &self.dwrite_factory,
-            (font_px as f32 - 2.0) * scale,
+            (font_px as f32 - 2.0).max(6.0) * scale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
@@ -472,7 +496,7 @@ impl IslandRenderer {
         }
         if let Ok(f) = make_text_format(
             &self.dwrite_factory,
-            (font_px as f32 - 4.0).max(10.5) * scale,
+            (font_px as f32 - 4.0).clamp(6.0, (font_px as f32 * 0.85).max(6.0)) * scale,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
@@ -931,18 +955,19 @@ impl IslandRenderer {
                         let diag = w.hypot(h);
 
                         // Pure album-art color mesh: two slow, silky counter-rotating blurred cover layers
+                        // Sized so their inscribed circles always cover the full bounds at any angle.
                         let layers = [
                             (
                                 cx + w * 0.06 * (t * 0.21).sin(),
                                 cy + h * 0.08 * (t * 0.17).cos(),
-                                diag * 1.28,
+                                diag * 1.55,
                                 t * 0.14,
                                 1.0 * opacity,
                             ),
                             (
                                 cx - w * 0.10 * (t * 0.19 + 1.2).cos(),
                                 cy + h * 0.12 * (t * 0.15 + 0.6).sin(),
-                                diag * 1.38,
+                                diag * 1.65,
                                 -t * 0.10 + 2.1,
                                 0.48 * opacity,
                             ),
@@ -1049,17 +1074,26 @@ impl IslandRenderer {
                 },
                 self.set_brush(rgba(1.0, 1.0, 1.0, 0.96)),
             );
-            if hovered {
-                let knob_x = (left + w * clamped_pct).clamp(left, right);
-                self.dc_rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: knob_x, y: cy },
-                        radiusX: 5.5 * s,
-                        radiusY: 5.5 * s,
-                    },
-                    self.set_brush(rgba(1.0, 1.0, 1.0, 1.0)),
-                );
-            }
+            let knob_x = (left + w * clamped_pct).clamp(left, right);
+            let halo_r = if hovered { 9.5 * s } else { 7.0 * s };
+            let halo_a = if hovered { 0.36 } else { 0.22 };
+            self.dc_rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: knob_x, y: cy },
+                    radiusX: halo_r,
+                    radiusY: halo_r,
+                },
+                self.set_brush(rgba(accent.r, accent.g, accent.b, halo_a)),
+            );
+            let knob_r = if hovered { 6.0 * s } else { 4.8 * s };
+            self.dc_rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: knob_x, y: cy },
+                    radiusX: knob_r,
+                    radiusY: knob_r,
+                },
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.98)),
+            );
         }
         hits.push(HitRegion {
             left,
@@ -1795,7 +1829,7 @@ impl IslandRenderer {
         unsafe {
             let cy = 22.0 * s;
 
-            // Pin button (24x24)
+            // Pin button (24x24) — universal pushpin icon
             let pin_cx = body_right - 74.0 * s;
             let pin_hov = hovered == Some(UiAction::TogglePin);
             self.draw_control_hover_bg(pin_cx, cy, 12.0 * s, pin_hov, pinned, accent);
@@ -1804,23 +1838,59 @@ impl IslandRenderer {
             } else if pin_hov {
                 rgba(1.0, 1.0, 1.0, 0.96)
             } else {
-                rgba(1.0, 1.0, 1.0, 0.45)
+                rgba(1.0, 1.0, 1.0, 0.55)
             };
-            self.dc_rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: pin_cx, y: cy - 1.5 * s },
-                    radiusX: 3.8 * s,
-                    radiusY: 3.8 * s,
+            let stroke = (1.35 * s).max(1.0);
+            if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: pin_cx - 3.2 * s,
+                            y: cy - 5.2 * s,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLine(D2D_POINT_2F {
+                        x: pin_cx + 3.2 * s,
+                        y: cy - 5.2 * s,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: pin_cx + 2.5 * s,
+                        y: cy - 1.0 * s,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: pin_cx + 4.4 * s,
+                        y: cy + 1.2 * s,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: pin_cx - 4.4 * s,
+                        y: cy + 1.2 * s,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: pin_cx - 2.5 * s,
+                        y: cy - 1.0 * s,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    if pinned {
+                        self.dc_rt.FillGeometry(&geo, self.set_brush(pin_col), None);
+                    } else {
+                        self.dc_rt
+                            .DrawGeometry(&geo, self.set_brush(pin_col), stroke, None);
+                    }
+                }
+            }
+            self.dc_rt.DrawLine(
+                D2D_POINT_2F {
+                    x: pin_cx,
+                    y: cy + 1.2 * s,
+                },
+                D2D_POINT_2F {
+                    x: pin_cx,
+                    y: cy + 6.4 * s,
                 },
                 self.set_brush(pin_col),
-                1.4 * s,
-                None,
-            );
-            self.dc_rt.DrawLine(
-                D2D_POINT_2F { x: pin_cx, y: cy + 2.3 * s },
-                D2D_POINT_2F { x: pin_cx, y: cy + 6.5 * s },
-                self.set_brush(pin_col),
-                1.5 * s,
+                stroke,
                 None,
             );
             hits.push(HitRegion {
@@ -1831,39 +1901,49 @@ impl IslandRenderer {
                 action: UiAction::TogglePin,
             });
 
-            // Settings Gear button (24x24)
+            // Settings Gear button (24x24) — universal 8-tooth cog icon
             let gear_cx = body_right - 47.0 * s;
             let gear_hov = hovered == Some(UiAction::OpenSettings);
             self.draw_control_hover_bg(gear_cx, cy, 12.0 * s, gear_hov, false, accent);
             let gear_col = if gear_hov {
                 rgba(1.0, 1.0, 1.0, 0.98)
             } else {
-                rgba(1.0, 1.0, 1.0, 0.45)
+                rgba(1.0, 1.0, 1.0, 0.55)
             };
             self.dc_rt.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: gear_cx, y: cy },
-                    radiusX: 3.6 * s,
-                    radiusY: 3.6 * s,
+                    radiusX: 4.3 * s,
+                    radiusY: 4.3 * s,
                 },
                 self.set_brush(gear_col),
-                1.4 * s,
+                1.7 * s,
                 None,
             );
-            for i in 0..6 {
-                let ang = (i as f32) * std::f32::consts::FRAC_PI_3;
+            self.dc_rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: gear_cx, y: cy },
+                    radiusX: 1.7 * s,
+                    radiusY: 1.7 * s,
+                },
+                self.set_brush(gear_col),
+                1.1 * s,
+                None,
+            );
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
                 let (sn, cs) = ang.sin_cos();
                 self.dc_rt.DrawLine(
                     D2D_POINT_2F {
-                        x: gear_cx + cs * 4.5 * s,
-                        y: cy + sn * 4.5 * s,
+                        x: gear_cx + cs * 4.7 * s,
+                        y: cy + sn * 4.7 * s,
                     },
                     D2D_POINT_2F {
-                        x: gear_cx + cs * 6.4 * s,
-                        y: cy + sn * 6.4 * s,
+                        x: gear_cx + cs * 6.7 * s,
+                        y: cy + sn * 6.7 * s,
                     },
                     self.set_brush(gear_col),
-                    1.5 * s,
+                    2.1 * s,
                     None,
                 );
             }
@@ -1891,7 +1971,7 @@ impl IslandRenderer {
             let close_col = if close_hov {
                 rgba(1.0, 1.0, 1.0, 1.0)
             } else {
-                rgba(1.0, 1.0, 1.0, 0.45)
+                rgba(1.0, 1.0, 1.0, 0.55)
             };
             self.dc_rt.DrawLine(
                 D2D_POINT_2F { x: close_cx - 3.8 * s, y: cy - 3.8 * s },
@@ -1915,6 +1995,81 @@ impl IslandRenderer {
                 action: UiAction::Close,
             });
         }
+    }
+
+    fn draw_hover_tooltip(
+        &self,
+        hits: &[HitRegion],
+        hovered: Option<UiAction>,
+        pinned: bool,
+        is_playing: bool,
+        bounds_l: f32,
+        bounds_r: f32,
+        bounds_h: f32,
+        s: f32,
+    ) {
+        let Some(act) = hovered else {
+            return;
+        };
+        let label = match act {
+            UiAction::TogglePin => {
+                if pinned {
+                    "Unpin"
+                } else {
+                    "Pin"
+                }
+            }
+            UiAction::OpenSettings => "Settings",
+            UiAction::Close => "Close",
+            UiAction::Prev => "Previous",
+            UiAction::TogglePlay => {
+                if is_playing {
+                    "Pause"
+                } else {
+                    "Play"
+                }
+            }
+            UiAction::Next => "Next",
+            UiAction::CycleRomaji => "Romanization",
+            UiAction::SeekBar => return,
+        };
+        let Some(hit) = hits.iter().find(|h| h.action == act) else {
+            return;
+        };
+
+        let tip_w = (label.len() as f32 * 5.4 + 12.0) * s;
+        let tip_h = 18.0 * s;
+        let cx = (hit.left + hit.right) * 0.5;
+        let pad = 6.0 * s;
+        let left = (cx - tip_w * 0.5)
+            .clamp(bounds_l + pad, (bounds_r - pad - tip_w).max(bounds_l + pad));
+        let top = if hit.bottom + 4.0 * s + tip_h <= bounds_h - 4.0 * s {
+            hit.bottom + 4.0 * s
+        } else {
+            (hit.top - 4.0 * s - tip_h).max(4.0 * s)
+        };
+        let rect = D2D_RECT_F {
+            left,
+            top,
+            right: left + tip_w,
+            bottom: top + tip_h,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: 3.5 * s,
+            radiusY: 3.5 * s,
+        };
+        unsafe {
+            self.dc_rt
+                .FillRoundedRectangle(&rr, self.set_brush(rgba(0.11, 0.115, 0.14, 0.96)));
+            self.dc_rt.DrawRoundedRectangle(
+                &rr,
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.24)),
+                1.0,
+                None,
+            );
+        }
+        self.draw_plain_text(label, &self.fmt_tooltip, rect, rgba(1.0, 1.0, 1.0, 0.94));
     }
 
     pub fn render_to_window(
@@ -2026,7 +2181,7 @@ impl IslandRenderer {
                     }
                     self.dc_rt.DrawRoundedRectangle(
                         &rr,
-                        self.set_brush(rgba(1.0, 1.0, 1.0, 0.12)),
+                        self.set_brush(rgba(1.0, 1.0, 1.0, 0.12 * opacity)),
                         1.0,
                         None,
                     );
@@ -2074,7 +2229,7 @@ impl IslandRenderer {
                         // Subtle inner rim on the notch
                         self.dc_rt.DrawGeometry(
                             &notch_geo,
-                            self.set_brush(rgba(1.0, 1.0, 1.0, 0.10)),
+                            self.set_brush(rgba(1.0, 1.0, 1.0, 0.10 * opacity)),
                             1.0,
                             None,
                         );
@@ -2131,7 +2286,7 @@ impl IslandRenderer {
                                 right: div_x + 1.0,
                                 bottom: notch_h - 22.0 * s,
                             },
-                            self.set_brush(rgba(1.0, 1.0, 1.0, 0.10)),
+                            self.set_brush(rgba(1.0, 1.0, 1.0, 0.10 * opacity)),
                         );
 
                         self.draw_rounded_album_art(
@@ -2198,7 +2353,7 @@ impl IslandRenderer {
                             pct,
                             accent,
                             s,
-                            snap.hovered_action == Some(UiAction::SeekBar),
+                            snap.seeking || snap.hovered_action == Some(UiAction::SeekBar),
                             &mut hits,
                         );
 
@@ -2290,7 +2445,7 @@ impl IslandRenderer {
                             pct,
                             accent,
                             s,
-                            snap.hovered_action == Some(UiAction::SeekBar),
+                            snap.seeking || snap.hovered_action == Some(UiAction::SeekBar),
                             &mut hits,
                         );
                         self.draw_compact_transport(
@@ -2334,10 +2489,22 @@ impl IslandRenderer {
                             pct,
                             accent,
                             s,
-                            snap.hovered_action == Some(UiAction::SeekBar),
+                            snap.seeking || snap.hovered_action == Some(UiAction::SeekBar),
                             &mut hits,
                         );
                     }
+                }
+                if snap.show_tooltip {
+                    self.draw_hover_tooltip(
+                        &hits,
+                        snap.hovered_action,
+                        snap.settings.pinned_expanded,
+                        is_playing,
+                        body_left,
+                        body_right,
+                        hf,
+                        s,
+                    );
                 }
             } else {
                 // CLOSED PILL (Idle 112x34 or Live Music Pill 460x44 / 460x52)
@@ -2374,7 +2541,7 @@ impl IslandRenderer {
                 }
                 self.dc_rt.DrawRoundedRectangle(
                     &rr,
-                    self.set_brush(rgba(1.0, 1.0, 1.0, 0.12)),
+                    self.set_brush(rgba(1.0, 1.0, 1.0, 0.12 * opacity)),
                     1.0,
                     None,
                 );
