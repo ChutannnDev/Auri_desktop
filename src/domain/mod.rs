@@ -79,7 +79,7 @@ impl StartupMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::AtLogin => "At login",
+            Self::AtLogin => "On Windows",
             Self::WhenMediaPlays => "When media plays",
         }
     }
