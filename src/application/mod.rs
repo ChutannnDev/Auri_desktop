@@ -3,7 +3,7 @@ use crate::domain::lrc::{
     map_text_to_syllable_curve, parse_lrc, split_background,
 };
 use crate::domain::matching::{
-    clean_media_metadata, drop_other_versions, has_missing_intro, match_track, rank_lyrics, same_timing,
+    clean_media_metadata, drop_other_versions, match_track, rank_lyrics,
 };
 use crate::domain::{
     AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
@@ -227,26 +227,22 @@ impl<
         Some(built)
     }
 
-    /// Every source that has lyrics for this track, in the order the user can cycle through.
+    /// Every source that has lyrics for this track, in priority order.
     pub fn lyrics_sources(&self, media: &MediaState) -> Vec<LyricsSource> {
-        let mut sources: Vec<LyricsSource> = self
-            .lyrics_cache
-            .lock()
-            .ok()
-            .and_then(|cache| {
-                let song = cache.get(&media.track_key())?;
-                Some(song.options.iter().map(|(r, _)| r.source).collect())
-            })
-            .unwrap_or_default();
+        let mut sources = Vec::new();
         if self.matching_bridge_track(media).is_some() {
             sources.push(LyricsSource::Spotify);
+        }
+        if let Ok(cache) = self.lyrics_cache.lock() {
+            if let Some(song) = cache.get(&media.track_key()) {
+                sources.extend(song.options.iter().map(|(r, _)| r.source));
+            }
         }
         sources
     }
 
-    /// Lyrics Spotify pushed for exactly this track. `None` leaves the online providers in charge,
-    /// also when their timing agrees with Spotify's and they have real word timing or an intro
-    /// that Spotify skips. A source the user chose overrides that comparison.
+    /// Lyrics Spotify pushed for this track. Prioritized above all online sources
+    /// unless the user explicitly selected a specific online source for this song.
     pub fn bridge_lyrics(
         &self,
         media: &MediaState,
@@ -254,26 +250,17 @@ impl<
     ) -> Option<Arc<TrackLyrics>> {
         let track = self.matching_bridge_track(media)?;
         let built = self.build_bridge_lyrics(track)?;
-        if choice == Some(LyricsSource::Spotify) {
+        if choice.is_none() || choice == Some(LyricsSource::Spotify) {
             return Some(built);
         }
 
         let key = media.track_key();
-        let use_online = self.lyrics_cache.lock().ok().is_some_and(|cache| {
+        let use_chosen_online = self.lyrics_cache.lock().ok().is_some_and(|cache| {
             cache.get(&key).is_some_and(|song| {
-                if song.options.iter().any(|(r, _)| Some(r.source) == choice) {
-                    return true;
-                }
-                let best = song.options.first();
-                best.and_then(|(r, _)| song.built.get(&r.source))
-                    .is_some_and(|online| {
-                        same_timing(&online.lines, &built.lines)
-                            && (online.word_timed
-                                || has_missing_intro(&online.lines, &built.lines))
-                    })
+                song.options.iter().any(|(r, _)| Some(r.source) == choice)
             })
         });
-        (!use_online).then_some(built)
+        (!use_chosen_online).then_some(built)
     }
 
     fn matching_bridge_track(&self, media: &MediaState) -> Option<Arc<BridgeTrack>> {
@@ -538,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn word_timed_lyrics_replace_pushed_ones_only_when_timing_agrees() {
+    fn spotify_bridge_is_prioritized_above_online_sources_unless_user_overrides() {
         struct WordTimed;
         impl LyricsProviderPort for WordTimed {
             fn fetch(
@@ -554,7 +541,7 @@ mod tests {
                 }])
             }
         }
-        for (stamp, pushed_wins) in [("00:01.20", false), ("00:09.00", true)] {
+        for stamp in ["00:01.20", "00:09.00"] {
             let services = AppServices::new(
                 DummyMedia,
                 WordTimed,
@@ -582,11 +569,12 @@ mod tests {
             };
             assert!(services.bridge_lyrics(&media, None).is_some());
             services.load_track_lyrics(&media, None, true).unwrap();
-            assert_eq!(services.bridge_lyrics(&media, None).is_some(), pushed_wins);
+            // Auto mode always prioritizes Spotify bridge over online sources.
+            assert!(services.bridge_lyrics(&media, None).is_some());
 
-            // The user's choice wins over the comparison, both ways.
+            // Spotify is listed first; explicit user choice still overrides.
             use LyricsSource::{Lrclib, Spotify};
-            assert_eq!(services.lyrics_sources(&media), vec![Lrclib, Spotify]);
+            assert_eq!(services.lyrics_sources(&media), vec![Spotify, Lrclib]);
             assert!(services.bridge_lyrics(&media, Some(Lrclib)).is_none());
             let pushed = services.bridge_lyrics(&media, Some(Spotify)).unwrap();
             assert_eq!(pushed.source, Some(Spotify));
