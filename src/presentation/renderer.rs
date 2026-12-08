@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -45,6 +45,7 @@ pub enum UiAction {
     Prev,
     TogglePlay,
     Next,
+    SeekBar,
     CycleRomaji,
     TogglePin,
     OpenSettings,
@@ -203,6 +204,9 @@ pub struct IslandRenderer {
     cached_romaji_layout: Option<IDWriteTextLayout>,
     cached_backing_key: LayoutKey,
     cached_backing_layout: Option<IDWriteTextLayout>,
+    cached_fitted: Vec<(LayoutKey, IDWriteTextLayout)>,
+    cached_notch_key: (i32, i32, i32, i32, i32),
+    cached_notch_geo: Option<ID2D1PathGeometry>,
 }
 
 impl IslandRenderer {
@@ -212,8 +216,10 @@ impl IslandRenderer {
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
+            // Direct2D renders into a CPU GDI DIB for UpdateLayeredWindow; software rasterization
+            // writes straight to RAM without loading a 50+ MB GPU driver / D3D11 heap or reading back.
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -342,6 +348,9 @@ impl IslandRenderer {
                 cached_romaji_layout: None,
                 cached_backing_key: Default::default(),
                 cached_backing_layout: None,
+                cached_fitted: Vec::with_capacity(8),
+                cached_notch_key: (0, 0, 0, 0, 0),
+                cached_notch_geo: None,
             };
 
             // Warm up DIB surface (max expanded bounds at 1.3x) and Direct2D shader pipeline
@@ -359,11 +368,21 @@ impl IslandRenderer {
             let rc = RECT {
                 left: 0,
                 top: 0,
-                right: 4,
-                bottom: 4,
+                right: 64,
+                bottom: 32,
             };
             if self.dc_rt.BindDC(self.mem_dc, &rc).is_ok() {
                 self.dc_rt.BeginDraw();
+                self.dc_rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                // Warm DirectWrite's CJK + symbol fallback fonts before the window is shown.
+                let box_rc = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 64.0,
+                    bottom: 32.0,
+                };
+                self.draw_plain_text("A あ 가 漢 ♪", &self.fmt_pill_lyric, box_rc, rgba(1.0, 1.0, 1.0, 0.01));
+                self.draw_plain_text("A あ 가 漢 ♪", &self.fmt_card_active, box_rc, rgba(1.0, 1.0, 1.0, 0.01));
                 self.dc_rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
                 let _ = self.dc_rt.EndDraw(None, None);
             }
@@ -379,6 +398,7 @@ impl IslandRenderer {
         self.cached_karaoke_layout = None;
         self.cached_romaji_layout = None;
         self.cached_backing_layout = None;
+        self.cached_fitted.clear();
 
         if let Ok(f) = make_text_format(
             &self.dwrite_factory,
@@ -892,27 +912,6 @@ impl IslandRenderer {
                         }
                     }
                 }
-                BgEffect::AlbumMesh => {
-                    if let Some(bg_bmp) = &self.cached_bg_bmp {
-                        self.dc_rt.DrawBitmap(
-                            bg_bmp,
-                            Some(&bounds),
-                            0.94 * opacity,
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                            None,
-                        );
-                        self.dc_rt.FillRectangle(
-                            &bounds,
-                            self.set_brush(rgba(0.02, 0.02, 0.04, 0.30 * opacity)),
-                        );
-                    } else {
-                        let (br, bg, bb) = palette[2];
-                        self.dc_rt.FillRectangle(
-                            &bounds,
-                            self.set_brush(rgba(br * 0.45, bg * 0.45, bb * 0.52, 0.94 * opacity)),
-                        );
-                    }
-                }
                 BgEffect::Animated => {
                     if let Some(bg_bmp) = &self.cached_bg_bmp {
                         let rot_around = |angle: f32, cx: f32, cy: f32| -> Matrix3x2 {
@@ -931,21 +930,21 @@ impl IslandRenderer {
                         let cy = (bounds.top + bounds.bottom) * 0.5;
                         let diag = w.hypot(h);
 
-                        // 2 visibly rotating & counter-rotating blurred album-cover layers
+                        // Pure album-art color mesh: two slow, silky counter-rotating blurred cover layers
                         let layers = [
                             (
-                                cx + w * 0.14 * (t * 0.65).sin(),
-                                cy + h * 0.18 * (t * 0.52).cos(),
-                                diag * 1.12,
-                                t * 0.55,
-                                0.96 * opacity,
+                                cx + w * 0.06 * (t * 0.21).sin(),
+                                cy + h * 0.08 * (t * 0.17).cos(),
+                                diag * 1.28,
+                                t * 0.14,
+                                1.0 * opacity,
                             ),
                             (
-                                cx - w * 0.20 * (t * 0.78 + 1.4).cos(),
-                                cy + h * 0.22 * (t * 0.61 + 0.7).sin(),
-                                diag * 1.05,
-                                -t * 0.78 + 1.8,
-                                0.58 * opacity,
+                                cx - w * 0.10 * (t * 0.19 + 1.2).cos(),
+                                cy + h * 0.12 * (t * 0.15 + 0.6).sin(),
+                                diag * 1.38,
+                                -t * 0.10 + 2.1,
+                                0.48 * opacity,
                             ),
                         ];
 
@@ -976,66 +975,10 @@ impl IslandRenderer {
                         );
                     }
 
-                    // 2 sweeping luminous color waves so motion is unmistakably fluid on every cover
-                    let waves = [
-                        (
-                            (accent.r, accent.g, accent.b),
-                            0.50 + 0.42 * (t * 0.95).sin(),
-                            0.35 + 0.40 * (t * 0.72).cos(),
-                            w * 0.46,
-                            h * 0.95,
-                            0.44,
-                        ),
-                        (
-                            palette[0],
-                            0.50 + 0.42 * (t * 0.82 + 2.6).cos(),
-                            0.65 + 0.38 * (t * 0.68 + 1.5).sin(),
-                            w * 0.44,
-                            h * 0.90,
-                            0.40,
-                        ),
-                    ];
-                    for ((r, g, b), fx, fy, rx, ry, peak_a) in waves {
-                        let stops = [
-                            D2D1_GRADIENT_STOP {
-                                position: 0.0,
-                                color: rgba(r, g, b, peak_a * opacity),
-                            },
-                            D2D1_GRADIENT_STOP {
-                                position: 0.55,
-                                color: rgba(r, g, b, peak_a * 0.30 * opacity),
-                            },
-                            D2D1_GRADIENT_STOP {
-                                position: 1.0,
-                                color: rgba(r, g, b, 0.0),
-                            },
-                        ];
-                        if let Ok(stop_col) = self.dc_rt.CreateGradientStopCollection(
-                            &stops,
-                            D2D1_GAMMA_2_2,
-                            D2D1_EXTEND_MODE_CLAMP,
-                        ) {
-                            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                                center: D2D_POINT_2F {
-                                    x: bounds.left + w * fx,
-                                    y: bounds.top + h * fy,
-                                },
-                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                                radiusX: rx.max(24.0),
-                                radiusY: ry.max(24.0),
-                            };
-                            if let Ok(grad) =
-                                self.dc_rt.CreateRadialGradientBrush(&rprops, None, &stop_col)
-                            {
-                                self.dc_rt.FillRectangle(&bounds, &grad);
-                            }
-                        }
-                    }
-
-                    // Subtle dark scrim so white karaoke lyrics stay razor-sharp
+                    // Light dark scrim so white karaoke lyrics stay crisp without muting cover colors
                     self.dc_rt.FillRectangle(
                         &bounds,
-                        self.set_brush(rgba(0.02, 0.02, 0.04, 0.28 * opacity)),
+                        self.set_brush(rgba(0.02, 0.02, 0.04, 0.18 * opacity)),
                     );
                 }
             }
@@ -1053,51 +996,78 @@ impl IslandRenderer {
         pct: f32,
         accent: D2D1_COLOR_F,
         s: f32,
+        hovered: bool,
+        hits: &mut Vec<HitRegion>,
     ) {
         let w = (right - left).max(1.0);
-        let fill_w = (w * pct.clamp(0.0, 1.0)).max(h);
+        let clamped_pct = pct.clamp(0.0, 1.0);
+        let fill_w = (w * clamped_pct).max(h);
+        let bar_h = if hovered { h * 1.25 } else { h };
         unsafe {
             self.dc_rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left,
-                        top: cy - h * 0.5,
+                        top: cy - bar_h * 0.5,
                         right,
-                        bottom: cy + h * 0.5,
+                        bottom: cy + bar_h * 0.5,
                     },
-                    radiusX: h * 0.5,
-                    radiusY: h * 0.5,
+                    radiusX: bar_h * 0.5,
+                    radiusY: bar_h * 0.5,
                 },
-                self.set_brush(rgba(1.0, 1.0, 1.0, 0.16)),
+                self.set_brush(rgba(1.0, 1.0, 1.0, if hovered { 0.24 } else { 0.16 })),
             );
             // Soft luminous halo behind filled bar
             self.dc_rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: left - 1.0 * s,
-                        top: cy - h * 0.5 - 2.0 * s,
+                        top: cy - bar_h * 0.5 - 2.0 * s,
                         right: left + fill_w + 1.0 * s,
-                        bottom: cy + h * 0.5 + 2.0 * s,
+                        bottom: cy + bar_h * 0.5 + 2.0 * s,
                     },
-                    radiusX: h,
-                    radiusY: h,
+                    radiusX: bar_h,
+                    radiusY: bar_h,
                 },
-                self.set_brush(rgba(accent.r, accent.g, accent.b, 0.20)),
+                self.set_brush(rgba(
+                    accent.r,
+                    accent.g,
+                    accent.b,
+                    if hovered { 0.34 } else { 0.20 },
+                )),
             );
             self.dc_rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left,
-                        top: cy - h * 0.5,
+                        top: cy - bar_h * 0.5,
                         right: left + fill_w,
-                        bottom: cy + h * 0.5,
+                        bottom: cy + bar_h * 0.5,
                     },
-                    radiusX: h * 0.5,
-                    radiusY: h * 0.5,
+                    radiusX: bar_h * 0.5,
+                    radiusY: bar_h * 0.5,
                 },
                 self.set_brush(rgba(1.0, 1.0, 1.0, 0.96)),
             );
+            if hovered {
+                let knob_x = (left + w * clamped_pct).clamp(left, right);
+                self.dc_rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: knob_x, y: cy },
+                        radiusX: 5.5 * s,
+                        radiusY: 5.5 * s,
+                    },
+                    self.set_brush(rgba(1.0, 1.0, 1.0, 1.0)),
+                );
+            }
         }
+        hits.push(HitRegion {
+            left,
+            top: cy - 12.0 * s,
+            right,
+            bottom: cy + 12.0 * s,
+            action: UiAction::SeekBar,
+        });
     }
 
     fn draw_compact_transport(
@@ -1286,6 +1256,7 @@ impl IslandRenderer {
 
         let cur = active_idx.unwrap_or(0);
         let interlude = interlude_line(&snap.lyrics.lines, effective_ms);
+        let font_key = snap.settings.lyrics_font_px;
         // During an interlude the line just sung moves up and the dots take its place.
         let prev_idx = match (&interlude, active_idx) {
             (Some(_), idx) => idx,
@@ -1295,9 +1266,10 @@ impl IslandRenderer {
             if let Some(prev_idx) = prev_idx {
                 // Overlapping vocals: keep the earlier line bright while it is still being sung.
                 let still_sung = snap.lyrics.lines[prev_idx].end_ms > effective_ms;
+                let fmt = self.fmt_card_dim.clone();
                 self.draw_fitted_text(
                     &snap.lyrics.lines[prev_idx].text,
-                    &self.fmt_card_dim,
+                    &fmt,
                     D2D_RECT_F {
                         left: lyr_l,
                         top: y_center - 54.0 * s + slide,
@@ -1305,6 +1277,7 @@ impl IslandRenderer {
                         bottom: y_center - 24.0 * s + slide,
                     },
                     rgba(1.0, 1.0, 1.0, if still_sung { 0.80 } else { 0.34 }),
+                    font_key,
                 );
             }
         }
@@ -1312,7 +1285,6 @@ impl IslandRenderer {
         let active_line = interlude.as_ref().unwrap_or(&snap.lyrics.lines[cur]);
         let has_rom = active_line.romanized_text.is_some();
         let mode = snap.settings.romaji_mode;
-        let font_key = snap.settings.lyrics_font_px;
 
         if active_idx.is_some() || interlude.is_some() {
             if has_rom && mode == RomajiMode::Both {
@@ -1410,9 +1382,10 @@ impl IslandRenderer {
                 }
             }
         } else {
+            let fmt = self.fmt_card_dim.clone();
             self.draw_fitted_text(
                 &active_line.text,
-                &self.fmt_card_dim,
+                &fmt,
                 D2D_RECT_F {
                     left: lyr_l,
                     top: y_center - 20.0 * s,
@@ -1420,6 +1393,7 @@ impl IslandRenderer {
                     bottom: y_center + 22.0 * s,
                 },
                 rgba(1.0, 1.0, 1.0, 0.56),
+                font_key,
             );
         }
 
@@ -1444,9 +1418,10 @@ impl IslandRenderer {
                 (None, None) => 1,
             };
             if let Some(next_line) = snap.lyrics.lines.get(next_idx) {
+                let fmt = self.fmt_card_dim.clone();
                 self.draw_fitted_text(
                     &next_line.text,
-                    &self.fmt_card_dim,
+                    &fmt,
                     D2D_RECT_F {
                         left: lyr_l,
                         top: y_center + next_top * s + slide,
@@ -1454,24 +1429,57 @@ impl IslandRenderer {
                         bottom: y_center + (next_top + 30.0) * s + slide,
                     },
                     rgba(1.0, 1.0, 1.0, 0.34),
+                    font_key,
                 );
             }
         }
     }
 
+    fn get_or_build_fitted_layout(
+        &mut self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+        font_key: u32,
+    ) -> Option<IDWriteTextLayout> {
+        let w_key = max_w.round() as i32;
+        let h_key = max_h.round() as i32;
+        if let Some(idx) = self.cached_fitted.iter().position(|(k, _)| {
+            k.0 == text && k.1 == w_key && k.2 == h_key && k.3 == font_key
+        }) {
+            return Some(self.cached_fitted[idx].1.clone());
+        }
+        let wtext: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe {
+            self.dwrite_factory
+                .CreateTextLayout(&wtext, fmt, max_w.max(1.0), max_h.max(1.0))
+        }
+        .ok()?;
+        fit_layout(&layout, fmt, wtext.len() as u32, max_w, max_h);
+        if self.cached_fitted.len() >= 8 {
+            self.cached_fitted.remove(0);
+        }
+        self.cached_fitted
+            .push(((text.to_string(), w_key, h_key, font_key), layout.clone()));
+        Some(layout)
+    }
+
     /// Like `draw_plain_text`, but a long lyric shrinks instead of being cut off.
     fn draw_fitted_text(
-        &self,
+        &mut self,
         text: &str,
         fmt: &IDWriteTextFormat,
         rect: D2D_RECT_F,
         color: D2D1_COLOR_F,
+        font_key: u32,
     ) {
-        let wtext: Vec<u16> = text.encode_utf16().collect();
+        if text.is_empty() {
+            return;
+        }
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        unsafe {
-            if let Ok(layout) = self.dwrite_factory.CreateTextLayout(&wtext, fmt, w, h) {
-                fit_layout(&layout, fmt, wtext.len() as u32, w, h);
+        if let Some(layout) = self.get_or_build_fitted_layout(text, fmt, w, h, font_key) {
+            unsafe {
                 self.dc_rt.DrawTextLayout(
                     D2D_POINT_2F {
                         x: rect.left,
@@ -1509,13 +1517,25 @@ impl IslandRenderer {
     }
 
     fn create_notch_geometry(
-        &self,
+        &mut self,
         w: f32,
         h: f32,
         ear: f32,
         bottom_r: f32,
         flip_h: Option<f32>,
     ) -> windows::core::Result<ID2D1PathGeometry> {
+        let key = (
+            (w * 2.0).round() as i32,
+            (h * 2.0).round() as i32,
+            (ear * 2.0).round() as i32,
+            (bottom_r * 2.0).round() as i32,
+            flip_h.map_or(-1, |v| (v * 2.0).round() as i32),
+        );
+        if self.cached_notch_key == key {
+            if let Some(geo) = &self.cached_notch_geo {
+                return Ok(geo.clone());
+            }
+        }
         unsafe {
             let geo = self.d2d_factory.CreatePathGeometry()?;
             let sink = geo.Open()?;
@@ -1555,6 +1575,8 @@ impl IslandRenderer {
             });
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
+            self.cached_notch_key = key;
+            self.cached_notch_geo = Some(geo.clone());
             Ok(geo)
         }
     }
@@ -1905,7 +1927,11 @@ impl IslandRenderer {
         let s = snap.scale;
         let is_idle = snap.media.is_none();
 
-        self.ensure_surface_capacity(w, h);
+        // Allocate up to the expanded dimensions for the current scale once so morph frames never
+        // reallocate CreateDIBSection mid-animation on high-DPI or >100% scaled displays.
+        let max_w = ((612.0 * s).ceil() as i32).max(w);
+        let max_h = ((195.0 * s).ceil() as i32).max(h);
+        self.ensure_surface_capacity(max_w, max_h);
         if self.mem_dc.is_invalid() {
             return Vec::new();
         }
@@ -1940,8 +1966,9 @@ impl IslandRenderer {
         let effective_ms = snap.display_ms + snap.settings.effective_offset_ms(&track_key);
         let active_idx = find_active_line_index(&snap.lyrics.lines, effective_ms);
 
+        let is_floating = snap.settings.island_position.is_floating();
         let draw_expanded = snap.is_expanded && snap.morph_t >= 0.45;
-        let ear_px = if draw_expanded {
+        let ear_px = if draw_expanded && !is_floating {
             16.0 * s * ((snap.morph_t - 0.45) / 0.55).clamp(0.0, 1.0)
         } else {
             0.0
@@ -1966,53 +1993,94 @@ impl IslandRenderer {
             let hf = h as f32;
 
             if draw_expanded {
-                let body_left = ear_px;
-                let body_right = wf - ear_px;
-                let notch_h = (hf - 3.0 * s).max(40.0);
-                let at_bottom = snap.settings.island_position.is_bottom();
-                let notch_top = if at_bottom { hf - notch_h } else { 0.0 };
-
-                if let Ok(notch_geo) = self.create_notch_geometry(
-                    wf,
-                    notch_h,
-                    ear_px,
-                    26.0 * s,
-                    at_bottom.then_some(hf),
-                ) {
-                    // Base #08080B notch surface
-                    self.dc_rt.FillGeometry(
-                        &notch_geo,
+                let (body_left, body_right, notch_h) = if is_floating {
+                    let pad = 1.5 * s;
+                    let card_rect = D2D_RECT_F {
+                        left: pad,
+                        top: pad,
+                        right: wf - pad,
+                        bottom: hf - pad,
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: card_rect,
+                        radiusX: snap.cur_radius_px,
+                        radiusY: snap.cur_radius_px,
+                    };
+                    self.dc_rt.FillRoundedRectangle(
+                        &rr,
                         self.set_brush(rgba(0.031, 0.031, 0.043, opacity)),
-                        None,
                     );
-
-                    // Dynamic background effect (Album Mesh / Ambient / Solid)
                     if snap.media.is_some() {
-                        let notch_clip: ID2D1Geometry = notch_geo.clone().into();
-                        self.draw_bg_effect(
-                            D2D_RECT_F {
-                                left: 0.0,
-                                top: notch_top,
-                                right: wf,
-                                bottom: notch_top + notch_h,
-                            },
-                            &notch_clip,
-                            snap.settings.bg_effect,
-                            accent,
-                            palette,
-                            opacity,
-                            snap.anim_time_sec,
-                        );
+                        if let Ok(card_geo) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr) {
+                            let card_clip: ID2D1Geometry = card_geo.into();
+                            self.draw_bg_effect(
+                                card_rect,
+                                &card_clip,
+                                snap.settings.bg_effect,
+                                accent,
+                                palette,
+                                opacity,
+                                snap.anim_time_sec,
+                            );
+                        }
                     }
-
-                    // Subtle inner rim on the notch
-                    self.dc_rt.DrawGeometry(
-                        &notch_geo,
-                        self.set_brush(rgba(1.0, 1.0, 1.0, 0.10)),
+                    self.dc_rt.DrawRoundedRectangle(
+                        &rr,
+                        self.set_brush(rgba(1.0, 1.0, 1.0, 0.12)),
                         1.0,
                         None,
                     );
-                }
+                    (pad, wf - pad, (hf - pad * 2.0).max(40.0))
+                } else {
+                    let body_left = ear_px;
+                    let body_right = wf - ear_px;
+                    let notch_h = (hf - 3.0 * s).max(40.0);
+                    let at_bottom = snap.settings.island_position.is_bottom();
+                    let notch_top = if at_bottom { hf - notch_h } else { 0.0 };
+
+                    if let Ok(notch_geo) = self.create_notch_geometry(
+                        wf,
+                        notch_h,
+                        ear_px,
+                        26.0 * s,
+                        at_bottom.then_some(hf),
+                    ) {
+                        // Base #08080B notch surface
+                        self.dc_rt.FillGeometry(
+                            &notch_geo,
+                            self.set_brush(rgba(0.031, 0.031, 0.043, opacity)),
+                            None,
+                        );
+
+                        // Dynamic background effect (Animated / Ambient / Solid)
+                        if snap.media.is_some() {
+                            let notch_clip: ID2D1Geometry = notch_geo.clone().into();
+                            self.draw_bg_effect(
+                                D2D_RECT_F {
+                                    left: 0.0,
+                                    top: notch_top,
+                                    right: wf,
+                                    bottom: notch_top + notch_h,
+                                },
+                                &notch_clip,
+                                snap.settings.bg_effect,
+                                accent,
+                                palette,
+                                opacity,
+                                snap.anim_time_sec,
+                            );
+                        }
+
+                        // Subtle inner rim on the notch
+                        self.dc_rt.DrawGeometry(
+                            &notch_geo,
+                            self.set_brush(rgba(1.0, 1.0, 1.0, 0.10)),
+                            1.0,
+                            None,
+                        );
+                    }
+                    (body_left, body_right, notch_h)
+                };
 
                 self.draw_pin_and_gear(
                     &mut hits,
@@ -2130,6 +2198,8 @@ impl IslandRenderer {
                             pct,
                             accent,
                             s,
+                            snap.hovered_action == Some(UiAction::SeekBar),
+                            &mut hits,
                         );
 
                         self.draw_nusa_player_controls(
@@ -2220,6 +2290,8 @@ impl IslandRenderer {
                             pct,
                             accent,
                             s,
+                            snap.hovered_action == Some(UiAction::SeekBar),
+                            &mut hits,
                         );
                         self.draw_compact_transport(
                             &mut hits,
@@ -2262,6 +2334,8 @@ impl IslandRenderer {
                             pct,
                             accent,
                             s,
+                            snap.hovered_action == Some(UiAction::SeekBar),
+                            &mut hits,
                         );
                     }
                 }
@@ -2710,5 +2784,23 @@ mod tests {
             assert!(metrics.height <= 48.5 && metrics.width <= 360.5, "wrap={wrap}");
             assert!(lines[..count as usize].iter().all(|l| !l.isTrimmed.as_bool()));
         }
+    }
+
+    #[test]
+    fn reuses_fitted_layouts_and_clears_them_on_format_change() {
+        let mut r = IslandRenderer::new().unwrap();
+        let fmt = r.fmt_card_dim.clone();
+        let first = r
+            .get_or_build_fitted_layout("Hello world", &fmt, 240.0, 30.0, 18)
+            .unwrap();
+        let second = r
+            .get_or_build_fitted_layout("Hello world", &fmt, 240.0, 30.0, 18)
+            .unwrap();
+        assert_eq!(
+            windows::core::Interface::as_raw(&first),
+            windows::core::Interface::as_raw(&second)
+        );
+        r.sync_formats(1.25, 20);
+        assert!(r.cached_fitted.is_empty());
     }
 }

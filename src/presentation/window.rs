@@ -5,7 +5,8 @@ use crate::domain::{
     MediaState, PillStyle, RomajiMode, RomanizerPort, SettingsPort, StartupPort, TrackLyrics,
 };
 use crate::presentation::monitors::{
-    enable_per_monitor_dpi, get_monitor, overlaying_taskbar_top, resolve_island_origin,
+    enable_per_monitor_dpi, enumerate_monitors, get_monitor, monitor_for_point,
+    overlaying_taskbar_top, resolve_floating_origin, resolve_island_origin,
 };
 use crate::presentation::renderer::{HitRegion, IslandRenderer, RenderSnapshot, UiAction};
 use crate::presentation::settings_window::{
@@ -21,27 +22,28 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL, TME_LEAVE,
-    TRACKMOUSEEVENT,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_ALT,
+    MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongW,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_WAKE: u32 = 0x8001;
 const HOTKEY_CLICK_THROUGH: i32 = 1;
+const DRAG_THRESHOLD_PX: i32 = 4;
 
 const TIMER_FRAME: usize = 1;
 const TIMER_TOPMOST: usize = 2;
@@ -129,6 +131,12 @@ struct UiController {
     last_tick_instant: Instant,
     is_visible: bool,
     taskbar_top: Option<i32>,
+    last_origin: (i32, i32),
+    last_size: (i32, i32),
+    drag_pending: bool,
+    drag_active: bool,
+    drag_start_cursor: (i32, i32),
+    drag_start_center: (i32, i32),
     dirty: bool,
 }
 
@@ -166,6 +174,14 @@ fn set_window_click_through(hwnd: HWND, enabled: bool) {
     }
 }
 
+fn frame_timer_ms(is_morphing: bool, is_sliding: bool, is_playing: bool) -> u32 {
+    if is_morphing || is_sliding || is_playing {
+        15
+    } else {
+        250
+    }
+}
+
 fn repaint_now(hwnd: HWND) {
     UI_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -173,7 +189,7 @@ fn repaint_now(hwnd: HWND) {
             return;
         };
 
-        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty, sources) = {
+        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty) = {
             let mut guard = ui.shared.lock().unwrap();
             let is_playing = guard.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
             let display_ms = if is_playing {
@@ -190,19 +206,30 @@ fn repaint_now(hwnd: HWND) {
                 display_ms,
                 is_playing,
                 bd,
-                guard.lyrics_sources.clone(),
             )
         };
 
         let (settings, source_changed) = {
             let mut sg = ui.settings_shared.lock().unwrap();
-            sg.current_track_key = media.as_ref().map(|m| m.track_key()).unwrap_or_default();
-            sg.current_track_title = media.as_ref().map(|m| m.title.clone()).unwrap_or_default();
-            let changed =
-                sg.current_lyrics_source != lyrics.source || sg.lyrics_sources != sources;
+            let want_title = media.as_ref().map_or("", |m| m.title.as_str());
+            if sg.current_track_title != want_title {
+                sg.current_track_title = want_title.to_string();
+                sg.current_track_key = media.as_ref().map(|m| m.track_key()).unwrap_or_default();
+            } else if media.is_none() && !sg.current_track_key.is_empty() {
+                sg.current_track_key.clear();
+            }
+            let sources_changed = backend_dirty && {
+                let guard = ui.shared.lock().unwrap();
+                if sg.lyrics_sources != guard.lyrics_sources {
+                    sg.lyrics_sources = guard.lyrics_sources.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            let changed = sg.current_lyrics_source != lyrics.source || sources_changed;
             sg.current_lyrics_source = lyrics.source;
-            sg.lyrics_sources = sources;
-            (sg.settings.clone(), changed)
+            (Arc::clone(&sg.settings), changed)
         };
         if source_changed {
             invalidate_settings_if_open();
@@ -263,11 +290,9 @@ fn repaint_now(hwnd: HWND) {
             }
         }
 
-        // Adaptive timer: 15ms (~64Hz Windows tick) while something moves smoothly (morph, slide,
-        // lyric sweep), 250ms otherwise; that still ticks the progress bar when no lyrics exist.
-        let is_sweeping = is_playing && !lyrics.lines.is_empty();
-        let is_animating = is_morphing || is_sliding || is_sweeping;
-        let want_timer = if is_animating { 15 } else { 250 };
+        // Adaptive timer: 15ms (~64Hz Windows tick) while playing or animating (morph, slide,
+        // waveform, bg effect, progress bar, lyric sweep); 250ms when paused or idle.
+        let want_timer = frame_timer_ms(is_morphing, is_sliding, is_playing);
         if want_timer != ui.timer_ms {
             ui.timer_ms = want_timer;
             unsafe {
@@ -292,8 +317,18 @@ fn repaint_now(hwnd: HWND) {
         // Even when idle, redraw only when dirty or gently pulsing at 4fps
         ui.dirty = false;
 
+        let is_floating = settings.island_position.is_floating();
+        let monitors = if is_floating {
+            enumerate_monitors()
+        } else {
+            Vec::new()
+        };
         let (mut mon, _) = get_monitor(settings.monitor_index);
-        if let Some(top) = ui.taskbar_top.filter(|_| at_bottom) {
+        if is_floating {
+            if let Some((cx, cy)) = settings.floating_pos {
+                mon = monitor_for_point(&monitors, &mon, cx, cy);
+            }
+        } else if let Some(top) = ui.taskbar_top.filter(|_| at_bottom) {
             mon.height = top - mon.top;
         }
         let scale = mon.dpi_scale * (settings.island_scale_pct as f32 / 100.0);
@@ -327,10 +362,11 @@ fn repaint_now(hwnd: HWND) {
         };
         let closed_r = closed_h * 0.5;
 
-        // Expanded Nusa Screenshot 1 dimensions: 580x192 body + 16px ears = 612x195
-        let exp_w = 612.0f32;
+        // Docked expanded: 580x192 body + 16px ears = 612x195.
+        // Floating expanded: 580x192 rounded card + 1.5px pad on each side = 583x195.
+        let exp_w = if is_floating { 583.0f32 } else { 612.0f32 };
         let exp_h = 195.0f32;
-        let exp_r = 26.0f32;
+        let exp_r = if is_floating { 24.0f32 } else { 26.0f32 };
 
         let cur_w = closed_w + (exp_w - closed_w) * ui.morph_t;
         let cur_h = closed_h + (exp_h - closed_h) * ui.morph_t;
@@ -338,9 +374,14 @@ fn repaint_now(hwnd: HWND) {
 
         let cur_w_px = (cur_w * scale).round() as i32;
         let cur_h_px = (cur_h * scale).round() as i32;
-        let y_gap_px = ((6.0 * (1.0 - ui.morph_t)) * mon.dpi_scale).round() as i32;
-        let (dst_x, dst_y) =
-            resolve_island_origin(&mon, settings.island_position, cur_w_px, cur_h_px, y_gap_px);
+        let (dst_x, dst_y) = if is_floating {
+            resolve_floating_origin(&monitors, &mon, settings.floating_pos, cur_w_px, cur_h_px).0
+        } else {
+            let y_gap_px = ((6.0 * (1.0 - ui.morph_t)) * mon.dpi_scale).round() as i32;
+            resolve_island_origin(&mon, settings.island_position, cur_w_px, cur_h_px, y_gap_px)
+        };
+        ui.last_origin = (dst_x, dst_y);
+        ui.last_size = (cur_w_px, cur_h_px);
 
         let snap = RenderSnapshot {
             media: media.as_deref(),
@@ -457,9 +498,10 @@ unsafe extern "system" fn wnd_proc(
                     };
                     let (next, saved_copy) = {
                         let mut sg = ui.settings_shared.lock().unwrap();
-                        sg.settings.click_through = !sg.settings.click_through;
-                        sg.click_through = sg.settings.click_through;
-                        (sg.click_through, sg.settings.clone())
+                        let next_ct = !sg.settings.click_through;
+                        Arc::make_mut(&mut sg.settings).click_through = next_ct;
+                        sg.click_through = next_ct;
+                        (sg.click_through, Arc::clone(&sg.settings))
                     };
                     (ui.save_settings)(&saved_copy);
                     if next {
@@ -511,6 +553,43 @@ unsafe extern "system" fn wnd_proc(
 
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
+                    if ui.drag_pending || ui.drag_active {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            let dx = pt.x - ui.drag_start_cursor.0;
+                            let dy = pt.y - ui.drag_start_cursor.1;
+                            if !ui.drag_active
+                                && (dx.abs() >= DRAG_THRESHOLD_PX
+                                    || dy.abs() >= DRAG_THRESHOLD_PX)
+                            {
+                                ui.drag_active = true;
+                                ui.hovered_action = None;
+                            }
+                            if ui.drag_active {
+                                let raw_cx = ui.drag_start_center.0 + dx;
+                                let raw_cy = ui.drag_start_center.1 + dy;
+                                let mut sg = ui.settings_shared.lock().unwrap();
+                                let mons = enumerate_monitors();
+                                let fallback = get_monitor(sg.settings.monitor_index).0;
+                                let m = monitor_for_point(&mons, &fallback, raw_cx, raw_cy);
+                                let half_w = ui.last_size.0 / 2;
+                                let half_h = ui.last_size.1 / 2;
+                                let cx = raw_cx.clamp(
+                                    m.left + half_w,
+                                    (m.left + m.width - half_w).max(m.left + half_w),
+                                );
+                                let cy = raw_cy.clamp(
+                                    m.top + half_h,
+                                    (m.top + m.height - half_h).max(m.top + half_h),
+                                );
+                                Arc::make_mut(&mut sg.settings).floating_pos = Some((cx, cy));
+                                ui.dirty = true;
+                                need_repaint = true;
+                            }
+                        }
+                        return;
+                    }
+
                     if !ui.tracking_mouse {
                         ui.tracking_mouse = true;
                         let mut tme = TRACKMOUSEEVENT {
@@ -552,6 +631,9 @@ unsafe extern "system" fn wnd_proc(
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
                     ui.tracking_mouse = false;
+                    if ui.drag_pending || ui.drag_active {
+                        return;
+                    }
                     ui.hovered_action = None;
                     let pinned = ui.settings_shared.lock().unwrap().settings.pinned_expanded;
                     if !pinned {
@@ -573,13 +655,34 @@ unsafe extern "system" fn wnd_proc(
             )> = None;
             let mut should_close = false;
             let mut changed = false;
+            let mut begin_capture = false;
 
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
-                    let pinned = ui.settings_shared.lock().unwrap().settings.pinned_expanded;
+                    let (pinned, is_floating) = {
+                        let sg = ui.settings_shared.lock().unwrap();
+                        (
+                            sg.settings.pinned_expanded,
+                            sg.settings.island_position.is_floating(),
+                        )
+                    };
                     let is_expanded = pinned || ui.is_hovered;
                     if !is_expanded {
                         let _ = KillTimer(hwnd, TIMER_HOVER_EXPAND);
+                        if is_floating {
+                            let mut pt = POINT::default();
+                            if GetCursorPos(&mut pt).is_ok() {
+                                ui.drag_pending = true;
+                                ui.drag_active = false;
+                                ui.drag_start_cursor = (pt.x, pt.y);
+                                ui.drag_start_center = (
+                                    ui.last_origin.0 + ui.last_size.0 / 2,
+                                    ui.last_origin.1 + ui.last_size.1 / 2,
+                                );
+                                begin_capture = true;
+                                return;
+                            }
+                        }
                         ui.is_hovered = true;
                         ui.dirty = true;
                         changed = true;
@@ -597,11 +700,38 @@ unsafe extern "system" fn wnd_proc(
                             UiAction::Next => {
                                 let _ = ui.control_tx.send(MediaAction::Next);
                             }
+                            UiAction::SeekBar => {
+                                let ratio = ((x - hit.left) / (hit.right - hit.left).max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let target_ms = {
+                                    let mut guard = ui.shared.lock().unwrap();
+                                    if let Some(m) = guard.media.as_ref() {
+                                        if m.duration_ms > 0 {
+                                            let ms = (ratio as f64 * m.duration_ms as f64).round()
+                                                as i64;
+                                            guard.anchor_ms = ms;
+                                            guard.anchor_instant = Instant::now();
+                                            guard.dirty = true;
+                                            Some(ms)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(ms) = target_ms {
+                                    let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                                    ui.dirty = true;
+                                    changed = true;
+                                }
+                            }
                             UiAction::CycleRomaji => {
                                 let snapshot = {
                                     let mut sg = ui.settings_shared.lock().unwrap();
-                                    sg.settings.romaji_mode = sg.settings.romaji_mode.cycle();
-                                    sg.settings.clone()
+                                    let next_mode = sg.settings.romaji_mode.cycle();
+                                    Arc::make_mut(&mut sg.settings).romaji_mode = next_mode;
+                                    Arc::clone(&sg.settings)
                                 };
                                 (ui.save_settings)(&snapshot);
                                 invalidate_settings_if_open();
@@ -611,8 +741,9 @@ unsafe extern "system" fn wnd_proc(
                             UiAction::TogglePin => {
                                 let snapshot = {
                                     let mut sg = ui.settings_shared.lock().unwrap();
-                                    sg.settings.pinned_expanded = !sg.settings.pinned_expanded;
-                                    sg.settings.clone()
+                                    let next_pin = !sg.settings.pinned_expanded;
+                                    Arc::make_mut(&mut sg.settings).pinned_expanded = next_pin;
+                                    Arc::clone(&sg.settings)
                                 };
                                 (ui.save_settings)(&snapshot);
                                 ui.dirty = true;
@@ -632,9 +763,26 @@ unsafe extern "system" fn wnd_proc(
                                 should_close = true;
                             }
                         }
+                    } else if is_floating {
+                        let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            ui.drag_pending = true;
+                            ui.drag_active = false;
+                            ui.drag_start_cursor = (pt.x, pt.y);
+                            ui.drag_start_center = (
+                                ui.last_origin.0 + ui.last_size.0 / 2,
+                                ui.last_origin.1 + ui.last_size.1 / 2,
+                            );
+                            begin_capture = true;
+                        }
                     }
                 }
             });
+
+            if begin_capture {
+                SetCapture(hwnd);
+            }
 
             if let Some((island_hwnd, shared_st, _)) = open_settings_args {
                 let cbs = SETTINGS_CALLBACKS_FACTORY.with(|f| {
@@ -650,6 +798,55 @@ unsafe extern "system" fn wnd_proc(
             } else if changed {
                 repaint_now(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (had_capture, need_repaint) = UI_STATE.with(|c| {
+                let mut borrow = c.borrow_mut();
+                let Some(ui) = borrow.as_mut() else {
+                    return (false, false);
+                };
+                if !ui.drag_pending && !ui.drag_active {
+                    return (false, false);
+                }
+                let was_active = ui.drag_active;
+                ui.drag_pending = false;
+                ui.drag_active = false;
+
+                if was_active {
+                    let snapshot = Arc::clone(&ui.settings_shared.lock().unwrap().settings);
+                    (ui.save_settings)(&snapshot);
+                    (true, false)
+                } else {
+                    let pinned = ui.settings_shared.lock().unwrap().settings.pinned_expanded;
+                    if !pinned && !ui.is_hovered {
+                        ui.is_hovered = true;
+                        ui.dirty = true;
+                        (true, true)
+                    } else {
+                        (true, false)
+                    }
+                }
+            });
+            if had_capture {
+                let _ = ReleaseCapture();
+            }
+            if need_repaint {
+                repaint_now(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            UI_STATE.with(|c| {
+                if let Some(ui) = c.borrow_mut().as_mut() {
+                    if ui.drag_active {
+                        let snapshot = Arc::clone(&ui.settings_shared.lock().unwrap().settings);
+                        (ui.save_settings)(&snapshot);
+                    }
+                    ui.drag_pending = false;
+                    ui.drag_active = false;
+                }
+            });
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -685,7 +882,7 @@ where
         ..Default::default()
     }));
     let settings_shared = Arc::new(Mutex::new(SettingsSharedState {
-        settings: initial_settings.clone(),
+        settings: Arc::new(initial_settings.clone()),
         click_through: initial_settings.click_through,
         current_track_key: String::new(),
         current_track_title: String::new(),
@@ -974,6 +1171,12 @@ where
                 last_tick_instant: Instant::now(),
                 is_visible: !initial_settings.hide_when_idle,
                 taskbar_top: None,
+                last_origin: (0, 6),
+                last_size: (112, 34),
+                drag_pending: false,
+                drag_active: false,
+                drag_start_cursor: (0, 0),
+                drag_start_center: (0, 0),
                 dirty: true,
             });
         });
@@ -1052,5 +1255,13 @@ mod tests {
         // A different track's start does not leak into the next track's source change.
         tx.send(request(4, "B", false)).unwrap();
         assert!(!newest_request(request(3, "A", true), &rx).song_start);
+    }
+
+    #[test]
+    fn keeps_fast_frame_timer_while_playing_even_without_lyrics() {
+        assert_eq!(frame_timer_ms(false, false, true), 15);
+        assert_eq!(frame_timer_ms(true, false, false), 15);
+        assert_eq!(frame_timer_ms(false, true, false), 15);
+        assert_eq!(frame_timer_ms(false, false, false), 250);
     }
 }

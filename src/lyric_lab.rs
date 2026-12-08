@@ -32,6 +32,11 @@ const SONGS: &[(&str, &str, bool)] = &[
     ("HUMBLE.", "Kendrick Lamar", true),
     ("Perfect", "Ed Sheeran", true),
     ("Espresso", "Sabrina Carpenter", false),
+    ("Bohemian Rhapsody", "Queen", false),
+    ("Cruel Summer", "Taylor Swift", false),
+    ("Shape of You", "Ed Sheeran", false),
+    ("Die With A Smile", "Lady Gaga", true),
+    ("Billie Jean", "Michael Jackson", true),
     // Korean.
     ("Super Shy", "NewJeans", false),
     ("LOVE DIVE", "IVE", false),
@@ -41,16 +46,28 @@ const SONGS: &[(&str, &str, bool)] = &[
     ("Next Level", "aespa", true),
     ("Hype Boy", "NewJeans", false),
     ("Magnetic", "ILLIT", true),
+    ("Ditto", "NewJeans", false),
+    ("APT.", "ROSÉ", false),
+    ("Dynamite", "BTS", false),
+    ("Seven (feat. Latto)", "Jung Kook", true),
     // Japanese.
     ("アイドル", "YOASOBI", false),
     ("Lemon", "米津玄師", false),
     ("Pretender", "Official髭男dism", true),
     ("夜に駆ける", "YOASOBI", false),
+    ("紅蓮華", "LiSA", false),
+    ("First Love", "宇多田ヒカル", false),
+    ("怪獣の花唄", "Vaundy", true),
     // Mandarin.
     ("晴天", "周杰伦", false),
     ("稻香", "周杰伦", false),
     ("光年之外", "G.E.M.邓紫棋", true),
     ("双截棍", "周杰伦", false),
+    ("告白气球", "周杰伦", false),
+    ("平凡之路", "朴树", false),
+    ("演员", "薛之谦", true),
+    // Spanish / Latin.
+    ("Despacito", "Luis Fonsi", true),
 ];
 
 fn lab_dir() -> PathBuf {

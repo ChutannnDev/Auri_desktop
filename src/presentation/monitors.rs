@@ -122,19 +122,67 @@ pub fn resolve_island_origin(
     let margin = (18.0 * mon.dpi_scale).round() as i32;
     let x = match align {
         HorizontalAlign::Left | HorizontalAlign::BottomLeft => mon.left + margin,
-        HorizontalAlign::Center | HorizontalAlign::BottomCenter => {
+        HorizontalAlign::Center | HorizontalAlign::BottomCenter | HorizontalAlign::Floating => {
             mon.left + (mon.width - width_px) / 2
         }
         HorizontalAlign::Right | HorizontalAlign::BottomRight => {
             mon.left + mon.width - width_px - margin
         }
     };
-    let y = if align.is_bottom() {
+    let y = if align.is_floating() {
+        mon.top + (mon.height - height_px) / 2
+    } else if align.is_bottom() {
         mon.top + mon.height - height_px - y_gap_px
     } else {
         mon.top + y_gap_px
     };
     (x, y)
+}
+
+/// Finds the monitor whose work area contains `(cx, cy)`, or the nearest one if off-screen.
+pub fn monitor_for_point(
+    monitors: &[MonitorInfo],
+    fallback: &MonitorInfo,
+    cx: i32,
+    cy: i32,
+) -> MonitorInfo {
+    if let Some(m) = monitors.iter().find(|m| {
+        cx >= m.left && cx < m.left + m.width && cy >= m.top && cy < m.top + m.height
+    }) {
+        return *m;
+    }
+    monitors
+        .iter()
+        .copied()
+        .min_by_key(|m| {
+            let nx = cx.clamp(m.left, m.left + m.width);
+            let ny = cy.clamp(m.top, m.top + m.height);
+            let dx = (cx - nx) as i64;
+            let dy = (cy - ny) as i64;
+            dx * dx + dy * dy
+        })
+        .unwrap_or(*fallback)
+}
+
+/// Resolves the top-left `(x, y)` and active monitor for a floating island centered at `center`,
+/// clamping inside that monitor's work area so the window never clips off-screen.
+pub fn resolve_floating_origin(
+    monitors: &[MonitorInfo],
+    fallback: &MonitorInfo,
+    center: Option<(i32, i32)>,
+    width_px: i32,
+    height_px: i32,
+) -> ((i32, i32), MonitorInfo) {
+    let (cx, cy) = center.unwrap_or((
+        fallback.left + fallback.width / 2,
+        fallback.top + fallback.height / 2,
+    ));
+    let mon = monitor_for_point(monitors, fallback, cx, cy);
+    let max_x = (mon.left + mon.width - width_px).max(mon.left);
+    let max_y = (mon.top + mon.height - height_px).max(mon.top);
+    let x = (cx - width_px / 2).clamp(mon.left, max_x);
+    let y = (cy - height_px / 2).clamp(mon.top, max_y);
+    ((x, y), mon)
 }
 
 #[cfg(test)]
@@ -160,5 +208,38 @@ mod tests {
         // Docked at the top, or on a monitor below this one.
         assert_eq!(bottom_bar_top(&mon, &bar(0)), None);
         assert_eq!(bottom_bar_top(&mon, &bar(2100)), None);
+    }
+
+    #[test]
+    fn floating_origin_centers_and_clamps_to_monitor_work_area() {
+        let m1 = MonitorInfo {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1040,
+            dpi_scale: 1.0,
+        };
+        let m2 = MonitorInfo {
+            left: 1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.5,
+        };
+        let mons = [m1, m2];
+
+        let ((x, y), mon) = resolve_floating_origin(&mons, &m1, None, 400, 100);
+        assert_eq!((x, y), (760, 470));
+        assert_eq!(mon.dpi_scale, 1.0);
+
+        let ((x, y), _) = resolve_floating_origin(&mons, &m1, Some((50, 20)), 400, 100);
+        assert_eq!((x, y), (0, 0));
+
+        let ((x, y), mon) = resolve_floating_origin(&mons, &m1, Some((2500, 500)), 400, 100);
+        assert_eq!((x, y), (2300, 450));
+        assert_eq!(mon.dpi_scale, 1.5);
+
+        let ((x, y), _) = resolve_floating_origin(&[m1], &m1, Some((3000, 500)), 400, 100);
+        assert_eq!((x, y), (1520, 450));
     }
 }

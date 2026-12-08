@@ -242,7 +242,7 @@ pub fn same_version(a: &str, b: &str) -> bool {
 }
 
 /// The script the lyrics are mostly written in.
-fn sung_language(rec: &LyricsRecord) -> Option<SongLanguage> {
+pub fn sung_language(rec: &LyricsRecord) -> Option<SongLanguage> {
     let (mut hangul, mut kana, mut han) = (0, 0, 0);
     for line in parse_record(rec) {
         for c in line.text.chars() {
@@ -274,11 +274,23 @@ pub fn drop_other_versions(title: &str, mut records: Vec<LyricsRecord>) -> Vec<L
             .is_none_or(|name| same_version(title, name))
     });
     let languages: Vec<_> = records.iter().map(sung_language).collect();
+    // Only an upload under exactly this title has a say: "Song (AI)" is a cover.
+    let wanted_name = normalize(strip_feat_suffix(title));
+    let exact: Vec<bool> = records
+        .iter()
+        .map(|r| {
+            r.track_name
+                .as_deref()
+                .is_none_or(|name| normalize(strip_feat_suffix(name)) == wanted_name)
+        })
+        .collect();
     let sources = |language| {
         let mut found: Vec<LyricsSource> = records
             .iter()
             .zip(&languages)
-            .filter(|(_, l)| **l == Some(language))
+            .zip(&exact)
+            .filter(|((_, l), exact)| **exact && **l == Some(language))
+            .map(|(pair, _)| pair)
             .map(|(r, _)| r.source)
             .collect();
         found.sort();
@@ -294,10 +306,11 @@ pub fn drop_other_versions(title: &str, mut records: Vec<LyricsRecord>) -> Vec<L
     let wrong = |language: SongLanguage| match wanted {
         // The title says which language; only enforce it when some source has it.
         Some(wanted) => language != wanted && sources(wanted) > 0,
-        // An original: Japanese releases lose a tie against Korean, Chinese words are often
-        // translations and lose to a Korean or Japanese majority.
+        // An original: Korean and Japanese go by majority and Korean wins a tie. Chinese words
+        // are often translations and lose to a Korean or Japanese majority.
         None => match language {
             SongLanguage::Ja => ko > 0 && ko >= ja,
+            SongLanguage::Ko => ja > ko,
             SongLanguage::Zh => ko.max(ja) > zh,
             _ => false,
         },
@@ -316,9 +329,14 @@ pub fn match_track(
     target: (&str, &str, Option<f64>),
     found: (&str, &str, f64),
 ) -> Option<MatchRank> {
-    let diff = match target.2 {
-        Some(t) if found.2 > 0.0 => (t - found.2).abs(),
-        _ => 0.0,
+    let (diff, rank_ms) = match target.2 {
+        Some(t) if found.2 > 0.0 => {
+            let d = (t - found.2).abs();
+            (d, (d * 1000.0) as i64)
+        }
+        // Unknown duration is allowed, but ranks behind candidates whose duration actually matched.
+        Some(_) => (0.0, (TRACK_TOLERANCE_SEC * 1000.0) as i64 + 1),
+        None => (0.0, 0),
     };
     if diff > TRACK_TOLERANCE_SEC || !same_version(target.0, found.0) {
         return None;
@@ -332,7 +350,7 @@ pub fn match_track(
         (false, true) => 2,
         (false, false) => return None,
     };
-    Some((rank, (diff * 1000.0) as i64))
+    Some((rank, rank_ms))
 }
 
 fn is_credit(line: &LyricLine) -> bool {
@@ -749,12 +767,60 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().all(|r| r.source != LyricsSource::Lrclib));
 
+        // A Japanese original: one source with the Korean release's words under the plain
+        // name is outvoted.
+        let japanese_original = vec![
+            record(LyricsSource::Kugou, Some("Song"), "밤"),
+            // A cover under a decorated title has no say.
+            record(LyricsSource::Netease, Some("Song (AI)"), "밤"),
+            record(LyricsSource::Netease, Some("Song"), "あ"),
+            record(LyricsSource::Lrclib, Some("Song"), "あ"),
+        ];
+        let kept = drop_other_versions("Song", japanese_original);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|r| r.source != LyricsSource::Kugou));
+
         // A song that only exists in Japanese keeps its lyrics.
         let only = vec![record(LyricsSource::Kugou, None, "あ")];
         assert_eq!(drop_other_versions("Song", only).len(), 1);
 
+        // When Kugou returns both Korean and Japanese KRCs under the plain title (like ICONIC
+        // HEART), Japanese wins when more sources have Japanese, and ties still go to Korean.
+        let iconic_heart = vec![
+            record(LyricsSource::Kugou, Some("ICONIC HEART"), "밤"),
+            record(LyricsSource::Kugou, Some("ICONIC HEART"), "あ"),
+            record(LyricsSource::Lrclib, Some("ICONIC HEART"), "あ"),
+            record(LyricsSource::Netease, Some("ICONIC HEART"), "あ"),
+        ];
+        let kept = drop_other_versions("ICONIC HEART", iconic_heart.clone());
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().all(|r| sung_language(r) == Some(SongLanguage::Ja)));
+        assert!(kept.iter().any(|r| r.source == LyricsSource::Kugou));
+
+        let tie = vec![
+            record(LyricsSource::Kugou, Some("ICONIC HEART"), "밤"),
+            record(LyricsSource::Kugou, Some("ICONIC HEART"), "あ"),
+        ];
+        let kept_tie = drop_other_versions("ICONIC HEART", tie);
+        assert_eq!(kept_tie.len(), 1);
+        assert_eq!(sung_language(&kept_tie[0]), Some(SongLanguage::Ko));
+
+        let kept_kr_ver = drop_other_versions(
+            "ICONIC HEART (Korean Ver.)",
+            vec![
+                record(LyricsSource::Kugou, Some("ICONIC HEART (Korean Ver.)"), "밤"),
+                record(LyricsSource::Lrclib, Some("ICONIC HEART (Korean Ver.)"), "밤"),
+            ],
+        );
+        assert_eq!(kept_kr_ver.len(), 2);
+
         let target = ("RUDE!", "Hearts2Hearts", None);
         assert!(match_track(target, ("RUDE! (Japanese Ver.)", "Hearts2Hearts", 0.0)).is_none());
+
+        // A candidate whose duration matches ranks ahead of one with no duration reported.
+        let with_dur = match_track(("ICONIC HEART", "Hearts2Hearts", Some(190.0)), ("ICONIC HEART", "Hearts2Hearts", 189.0)).unwrap();
+        let no_dur = match_track(("ICONIC HEART", "Hearts2Hearts", Some(190.0)), ("ICONIC HEART", "Hearts2Hearts", 0.0)).unwrap();
+        assert!(with_dur < no_dur);
     }
 
     #[test]

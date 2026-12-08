@@ -70,13 +70,63 @@ fn strip_word_tags(body: &str) -> String {
     unescape_xml(&out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+fn latin_word_syllable_tenths(word: &[u8]) -> i64 {
+    let mut groups = 0i64;
+    let mut in_vowels = false;
+    for &b in word {
+        let c = b.to_ascii_lowercase();
+        let vowel = matches!(c, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+        if vowel && !in_vowels {
+            groups += 1;
+        }
+        in_vowels = vowel;
+    }
+    if groups >= 2 {
+        let n = word.len();
+        let at = |i: usize| word[i].to_ascii_lowercase();
+        let is_v = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+        // Silent trailing `-e` (`love`, `like`, `come`, `phone`, `where`), except syllabic `-le` (`table`).
+        if at(n - 1) == b'e' && !is_v(at(n - 2)) && !(at(n - 2) == b'l' && n >= 3 && !is_v(at(n - 3))) {
+            groups -= 1;
+        } else if n >= 4 && at(n - 2) == b'e' && at(n - 1) == b'd' && !is_v(at(n - 3))
+            && !matches!(at(n - 3), b't' | b'd' | b'l')
+        {
+            // `-ed` without an extra syllable (`loved`, `called`, `turned`, not `blinded` or `settled`).
+            groups -= 1;
+        } else if n >= 4 && at(n - 2) == b'e' && at(n - 1) == b's' && !is_v(at(n - 3))
+            && !matches!(at(n - 3), b's' | b'z' | b'x' | b'c' | b'g' | b'l')
+            && !(n >= 5 && matches!(at(n - 3), b'h') && matches!(at(n - 4), b's' | b'c'))
+        {
+            // `-es` without an extra syllable (`comes`, `likes`, `times`, not `places` or `wishes`).
+            groups -= 1;
+        }
+    }
+    groups * 10
+}
+
 /// Syllables sung for `text`, in tenths: a vowel group of Latin text, a kana mora, a hangul
 /// block or a Chinese character each count one. Kanji in Japanese usually read as two morae
 /// and sometimes one; 1.6 matched real word timing best.
 fn syllable_tenths(text: &str, japanese: bool) -> i64 {
     let mut tenths = 0;
+    let mut latin_word: Vec<u8> = Vec::new();
     let mut in_vowels = false;
+    let flush_latin = |buf: &mut Vec<u8>, acc: &mut i64| {
+        if !buf.is_empty() {
+            *acc += latin_word_syllable_tenths(buf);
+            buf.clear();
+        }
+    };
     for c in text.chars() {
+        if c.is_ascii_alphabetic() {
+            latin_word.push(c as u8);
+            continue;
+        }
+        // Keep apostrophes inside contractions (`don't`, `you're`, `I've`) as one word.
+        if matches!(c, '\'' | '\u{2019}') && !latin_word.is_empty() {
+            continue;
+        }
+        flush_latin(&mut latin_word, &mut tenths);
         let vowel = matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
         tenths += match c as u32 {
             // Small kana and the long vowel mark extend the mora before them.
@@ -91,6 +141,7 @@ fn syllable_tenths(text: &str, japanese: bool) -> i64 {
         };
         in_vowels = vowel && c.is_alphabetic();
     }
+    flush_latin(&mut latin_word, &mut tenths);
     tenths
 }
 
@@ -100,7 +151,7 @@ fn has_kana(text: &str) -> bool {
 
 /// Splits a clean display line into `LyricWord` entries with exact UTF-16 offsets, spread over
 /// `start_ms..end_ms` by how many syllables each word has.
-fn build_timed_words(text: &str, start_ms: i64, end_ms: i64) -> Vec<LyricWord> {
+fn build_timed_words(text: &str, start_ms: i64, end_ms: i64, final_hold_tenths: i64) -> Vec<LyricWord> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -139,10 +190,26 @@ fn build_timed_words(text: &str, start_ms: i64, end_ms: i64) -> Vec<LyricWord> {
 
     let end_ms = end_ms.max(start_ms + 120);
     let japanese = has_kana(trimmed);
-    // Even a word with no vowel (`brr`, `tsk`) takes a moment to sing.
+    let n_words = slices.len();
+    // Even a word with no vowel (`brr`, `tsk`) takes a moment to sing; a mid-line comma leaves a
+    // short breath, and the final word of a multi-word line holds the phrase ending on slower
+    // songs (not on unspaced per-character CJK lines, where one character is not a whole word).
+    let is_spaced = trimmed.chars().any(char::is_whitespace);
     let weights: Vec<i64> = slices
         .iter()
-        .map(|(_, _, tok)| syllable_tenths(tok, japanese).max(5))
+        .enumerate()
+        .map(|(i, (_, _, tok))| {
+            let base = syllable_tenths(tok, japanese).max(5);
+            let hold = if is_spaced { final_hold_tenths } else { final_hold_tenths / 2 };
+            let bonus = if n_words >= 3 && i + 1 == n_words {
+                hold
+            } else if i + 1 < n_words && tok.ends_with([',', '，', '、', ';', '?', '!']) {
+                6
+            } else {
+                0
+            };
+            base + bonus
+        })
         .collect();
     let total_weight: i64 = weights.iter().sum::<i64>().max(1);
     let duration = end_ms - start_ms;
@@ -234,15 +301,50 @@ pub fn estimate_word_timing(lines: &mut [LyricLine]) {
     }
 }
 
+/// True when `text` repeats the same word three or more times in a row (`bad, bad, bad...`,
+/// `yeah yeah yeah`, `허우적대 허우적대 허우적대`): hooks chant those on the beat across the bar rather
+/// than rushing them at rap-verse syllable speed.
+fn has_chant_run(text: &str) -> bool {
+    let mut prev = String::new();
+    let mut run = 0usize;
+    for raw in text.split_whitespace() {
+        let word: String = raw
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if word.is_empty() {
+            continue;
+        }
+        if word == prev {
+            run += 1;
+            if run >= 3 {
+                return true;
+            }
+        } else {
+            prev = word;
+            run = 1;
+        }
+    }
+    false
+}
+
 /// Times the words of `line` from its start, `gap_ms` to the next line and the song's pace.
 fn estimate_words(line: &mut LyricLine, gap_ms: i64, pace_ms: i64) {
     let tenths = syllable_tenths(&line.text, has_kana(&line.text)).max(5);
     // Slower songs leave more of the gap to breath and held notes.
     let slow = (pace_ms - FAST_PACE_MS).clamp(0, SLOW_PACE_MS - FAST_PACE_MS);
     let fill_pct = 100 - 15 * slow / (SLOW_PACE_MS - FAST_PACE_MS);
+    let final_hold = 8 * slow / (SLOW_PACE_MS - FAST_PACE_MS);
     let at_pace = tenths * pace_ms * PACE_SLACK_TENTHS / 100;
-    let vocal = (gap_ms * fill_pct / 100).min(at_pace).max(120);
-    line.words = build_timed_words(&line.text, line.start_ms, line.start_ms + vocal);
+    let filled = gap_ms * fill_pct / 100;
+    let vocal = if gap_ms < INTERLUDE_MIN_MS && has_chant_run(&line.text) {
+        filled
+    } else {
+        filled.min(at_pace)
+    }
+    .max(120);
+    line.words = build_timed_words(&line.text, line.start_ms, line.start_ms + vocal, final_hold);
     // Interlude dots start at `end_ms`, never while the line is still sung.
     if let Some(last) = line.words.last() {
         line.end_ms = line.end_ms.max(last.end_ms);
@@ -950,12 +1052,65 @@ mod tests {
     fn counts_syllables_per_script() {
         assert_eq!(syllable_tenths("beautiful", false), 30);
         assert_eq!(syllable_tenths("brr", false), 0);
+        // Silent trailing `-e`, `-ed`, `-es` vs syllabic `-le`, `-ted`, `-ces`.
+        assert_eq!(syllable_tenths("love", false), 10);
+        assert_eq!(syllable_tenths("like", false), 10);
+        assert_eq!(syllable_tenths("where", false), 10);
+        assert_eq!(syllable_tenths("loved", false), 10);
+        assert_eq!(syllable_tenths("comes", false), 10);
+        assert_eq!(syllable_tenths("table", false), 20);
+        assert_eq!(syllable_tenths("blinded", false), 20);
+        assert_eq!(syllable_tenths("places", false), 20);
         // Small kana and the long vowel mark do not add a mora; kanji in Japanese reads longer.
         assert_eq!(syllable_tenths("きょう", false), 20);
         assert_eq!(syllable_tenths("ラーメン", false), 30);
         assert_eq!(syllable_tenths("夜", true), 16);
         assert_eq!(syllable_tenths("夜", false), 10);
         assert_eq!(syllable_tenths("사랑해", false), 30);
+    }
+
+    #[test]
+    fn chanted_repeated_words_fill_the_bar_without_stretching_over_breaks() {
+        let mut lines = parse_lrc(
+            "[00:02.00]Every time I wanna go and get gone
+             [00:04.00]Got the people calling it Photoshop
+             [00:06.00]Wake up in Vegas nah she don't stop
+             [00:08.00]But she rollin so classic like a Cuban
+             [00:10.00]Her voice in my head all I wanna hear
+             [00:12.00]Got me writing poems in my zone now
+             [00:14.00]Caught in her web yeah she is a spidey
+             [00:38.50]She's so bad, bad, bad, bad, bad, bad, bad
+             [00:42.26]She's so bad
+             [00:44.00]Hey, hey, hey
+             [00:56.00]Back to the verse now",
+        );
+        estimate_word_timing(&mut lines);
+        // Fast ~220 ms/syllable verses would cap a 9-syllable line near 40.7 s; the chant fills the bar.
+        let hook_end = lines[7].words.last().unwrap().end_ms;
+        assert!(hook_end >= 42_200, "hook_end={hook_end}");
+        // Repeated words before an instrumental break (>= 5 s) still stop at the song pace.
+        let break_end = lines[9].words.last().unwrap().end_ms;
+        assert!(break_end < 45_000, "break_end={break_end}");
+    }
+
+    #[test]
+    fn comma_and_phrase_final_hold_shift_words_without_moving_line_end() {
+        let mut plain = parse_lrc(
+            "[00:10.00]Hold on hold on
+             [00:14.00]Hold on, hold on
+             [00:18.00]Never mind find you
+             [00:22.00]Slow ballad pacing line",
+        );
+        estimate_word_timing(&mut plain);
+        // A comma after `on,` delays the second `hold` without changing the line's sung duration.
+        assert!(
+            plain[1].words[2].start_ms - plain[1].start_ms
+                > plain[0].words[2].start_ms - plain[0].start_ms
+        );
+        assert_eq!(
+            plain[1].words.last().unwrap().end_ms - plain[1].start_ms,
+            plain[0].words.last().unwrap().end_ms - plain[0].start_ms
+        );
     }
 
     #[test]

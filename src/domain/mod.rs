@@ -69,8 +69,8 @@ impl RomajiMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ExpandTrigger {
-    #[default]
     Hover,
+    #[default]
     Click,
 }
 
@@ -92,6 +92,7 @@ pub enum HorizontalAlign {
     BottomLeft,
     BottomCenter,
     BottomRight,
+    Floating,
 }
 
 impl HorizontalAlign {
@@ -99,14 +100,19 @@ impl HorizontalAlign {
         matches!(self, Self::BottomLeft | Self::BottomCenter | Self::BottomRight)
     }
 
+    pub fn is_floating(self) -> bool {
+        matches!(self, Self::Floating)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Left => "Left",
-            Self::Center => "Center",
-            Self::Right => "Right",
+            Self::Left => "Top Left",
+            Self::Center => "Top Center",
+            Self::Right => "Top Right",
             Self::BottomLeft => "Bottom Left",
             Self::BottomCenter => "Bottom Center",
             Self::BottomRight => "Bottom Right",
+            Self::Floating => "Floating",
         }
     }
 }
@@ -129,7 +135,6 @@ pub enum AccentMode {
 pub enum BgEffect {
     #[default]
     Animated,
-    AlbumMesh,
     Ambient,
     Solid,
 }
@@ -137,8 +142,7 @@ pub enum BgEffect {
 impl BgEffect {
     pub fn cycle(self) -> Self {
         match self {
-            Self::Animated => Self::AlbumMesh,
-            Self::AlbumMesh => Self::Ambient,
+            Self::Animated => Self::Ambient,
             Self::Ambient => Self::Solid,
             Self::Solid => Self::Animated,
         }
@@ -147,7 +151,6 @@ impl BgEffect {
     pub fn label(self) -> &'static str {
         match self {
             Self::Animated => "Animated",
-            Self::AlbumMesh => "Album Match",
             Self::Ambient => "Ambient",
             Self::Solid => "Solid",
         }
@@ -234,6 +237,7 @@ pub enum MediaAction {
     Toggle,
     Next,
     Prev,
+    Seek(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +411,9 @@ pub struct AppSettings {
     pub monitor_index: usize,
     #[serde(deserialize_with = "ok_or_default")]
     pub island_position: HorizontalAlign,
+    /// Saved center `(x, y)` in screen pixels when `island_position` is `Floating`.
+    #[serde(default)]
+    pub floating_pos: Option<(i32, i32)>,
     pub island_scale_pct: u32,
     pub opacity_pct: u32,
     #[serde(deserialize_with = "ok_or_default")]
@@ -435,21 +442,22 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             start_with_windows: false,
-            expand_trigger: ExpandTrigger::Hover,
+            expand_trigger: ExpandTrigger::Click,
             hide_when_idle: false,
             click_through: false,
             pinned_expanded: false,
             monitor_index: 0,
             island_position: HorizontalAlign::Center,
+            floating_pos: None,
             island_scale_pct: 100,
-            opacity_pct: 96,
+            opacity_pct: 100,
             accent_mode: AccentMode::AlbumArt,
             bg_effect: BgEffect::Animated,
             player_layout: PlayerLayout::SideBySide,
             pill_style: PillStyle::Lyrics,
             romaji_mode: RomajiMode::Both,
             karaoke_effect: KaraokeEffect::Glow,
-            lyrics_font_px: 16,
+            lyrics_font_px: 18,
             offset_ms: 0,
             song_offsets: HashMap::new(),
             lyrics_choices: HashMap::new(),
@@ -718,9 +726,14 @@ mod tests {
         assert_eq!(loaded.romaji_mode, RomajiMode::Romaji);
         assert_eq!(loaded.offset_ms, 400);
         assert!(!loaded.pinned_expanded);
+        assert_eq!(loaded.expand_trigger, ExpandTrigger::Click);
+        assert_eq!(loaded.island_position, HorizontalAlign::Center);
+        assert_eq!(loaded.island_position.label(), "Top Center");
+        assert_eq!(HorizontalAlign::Left.label(), "Top Left");
+        assert_eq!(HorizontalAlign::Right.label(), "Top Right");
         assert_eq!(loaded.island_scale_pct, 100);
-        assert_eq!(loaded.opacity_pct, 96);
-        assert_eq!(loaded.lyrics_font_px, 16);
+        assert_eq!(loaded.opacity_pct, 100);
+        assert_eq!(loaded.lyrics_font_px, 18);
         assert_eq!(loaded.media_source, MediaSource::SpotifyOnly);
 
         let with_unknown = r#"{"romaji_mode":"Original","offset_ms":-600,"unknown_old_key":123}"#;

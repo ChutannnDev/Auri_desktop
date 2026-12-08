@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -125,7 +125,7 @@ impl SettingsHit {
 }
 
 pub struct SettingsSharedState {
-    pub settings: AppSettings,
+    pub settings: Arc<AppSettings>,
     pub click_through: bool,
     pub current_track_key: String,
     pub current_track_title: String,
@@ -227,7 +227,7 @@ pub fn open_or_focus_settings(
             return;
         };
         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -612,7 +612,7 @@ impl SettingsWinController {
         let (settings, click_through, track_title, track_key, shown_source, sources) = {
             let g = self.shared.lock().unwrap();
             (
-                g.settings.clone(),
+                Arc::clone(&g.settings),
                 g.click_through,
                 g.current_track_title.clone(),
                 g.current_track_key.clone(),
@@ -1110,7 +1110,7 @@ impl SettingsWinController {
                     );
                 }
                 SettingsTab::Source => {
-                    self.draw_row_label(cl, y, cr - 110.0 * s, "Spotify only (Default)");
+                    self.draw_row_label(cl, y, cr - 110.0 * s, "Spotify only");
                     self.draw_pill_btn(
                         D2D_RECT_F {
                             left: cr - 92.0 * s,
@@ -1182,6 +1182,7 @@ impl SettingsWinController {
                         HorizontalAlign::BottomLeft,
                         HorizontalAlign::BottomCenter,
                         HorizontalAlign::BottomRight,
+                        HorizontalAlign::Floating,
                     ]
                     .into_iter()
                     .map(|v| {
@@ -1194,7 +1195,6 @@ impl SettingsWinController {
                     .collect(),
                     DropdownId::BgEffect => [
                         BgEffect::Animated,
-                        BgEffect::AlbumMesh,
                         BgEffect::Ambient,
                         BgEffect::Solid,
                     ]
@@ -1431,7 +1431,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let saved_copy = {
                         let mut g = win.shared.lock().unwrap();
                         let track_key = g.current_track_key.clone();
-                        let s = &mut g.settings;
+                        let s = Arc::make_mut(&mut g.settings);
                         match act {
                             SettingsAction::ToggleStartup => {
                                 s.start_with_windows = !s.start_with_windows;
@@ -1447,12 +1447,18 @@ unsafe extern "system" fn settings_wnd_proc(
                                 let (_, count) = get_monitor(0);
                                 if count > 1 {
                                     s.monitor_index = (s.monitor_index + count - 1) % count;
+                                    if s.island_position.is_floating() {
+                                        s.floating_pos = None;
+                                    }
                                 }
                             }
                             SettingsAction::NextMonitor => {
                                 let (_, count) = get_monitor(0);
                                 if count > 1 {
                                     s.monitor_index = (s.monitor_index + 1) % count;
+                                    if s.island_position.is_floating() {
+                                        s.floating_pos = None;
+                                    }
                                 }
                             }
                             SettingsAction::SetPosition(v) => {
@@ -1555,7 +1561,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             _ => {}
                         }
-                        s.clone()
+                        Arc::clone(&g.settings)
                     };
 
                     if let Some(enabled) = startup_change {

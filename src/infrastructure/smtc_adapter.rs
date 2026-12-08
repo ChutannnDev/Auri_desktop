@@ -265,15 +265,20 @@ fn build_blurred_bg_bgra(img: &image::DynamicImage) -> (u32, u32, Vec<u8>) {
     let small = img.resize_to_fill(W as u32, H as u32, FilterType::Triangle).to_rgba8();
     let raw = small.as_raw();
 
+    // Pre-boost vivid hues before blurring so colorful accents survive surrounding neutrals
     let mut cur: Vec<[f32; 3]> = raw
         .chunks_exact(4)
-        .map(|px| [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0])
+        .map(|px| {
+            let (h_v, s_v, l_v) = rgb_to_hsl(px[0], px[1], px[2]);
+            let (r, g, b) = hsl_to_rgb(h_v, (s_v * 1.45).clamp(0.0, 1.0), l_v);
+            [r, g, b]
+        })
         .collect();
     let mut tmp = vec![[0.0f32; 3]; W * H];
 
-    // 2-pass separable box blur (radius 3) preserves distinct glowing color clouds
-    let r: isize = 3;
-    for _ in 0..2 {
+    // 3-pass separable box blur (radius 5) approximates a silky Gaussian blur with pure color clouds
+    let r: isize = 5;
+    for _ in 0..3 {
         // Horizontal
         for y in 0..H {
             for x in 0..W {
@@ -308,7 +313,7 @@ fn build_blurred_bg_bgra(img: &image::DynamicImage) -> (u32, u32, Vec<u8>) {
         }
     }
 
-    // Boost saturation (1.5x) & tune brightness like Spicy Lyrics / Apple Music canvas
+    // Rich Apple Music / Spicy Lyrics color grading: lush saturation + deep shadows for crisp lyrics
     let mut bgra = Vec::with_capacity(W * H * 4);
     for [r_f, g_f, b_f] in cur {
         let (h_v, s_v, l_v) = rgb_to_hsl(
@@ -316,7 +321,8 @@ fn build_blurred_bg_bgra(img: &image::DynamicImage) -> (u32, u32, Vec<u8>) {
             (g_f * 255.0).round() as u8,
             (b_f * 255.0).round() as u8,
         );
-        let (nr, ng, nb) = hsl_to_rgb(h_v, (s_v * 1.50).clamp(0.0, 0.95), (l_v * 0.86).clamp(0.06, 0.62));
+        let l_curved = (l_v * l_v * (3.0 - 2.0 * l_v) * 0.72 + l_v * 0.16).clamp(0.05, 0.56);
+        let (nr, ng, nb) = hsl_to_rgb(h_v, (s_v * 1.55).clamp(0.0, 0.96), l_curved);
         bgra.push((nb * 255.0).round().clamp(0.0, 255.0) as u8);
         bgra.push((ng * 255.0).round().clamp(0.0, 255.0) as u8);
         bgra.push((nr * 255.0).round().clamp(0.0, 255.0) as u8);
@@ -490,6 +496,14 @@ impl MediaSessionPort for WindowsSmtcAdapter {
                     .map_err(|e| format!("TrySkipPreviousAsync failed: {e}"))?
                     .get()
                     .map_err(|e| format!("SkipPrevious await failed: {e}"))?;
+            }
+            MediaAction::Seek(pos_ms) => {
+                let ticks = pos_ms.max(0).saturating_mul(10_000);
+                session
+                    .TryChangePlaybackPositionAsync(ticks)
+                    .map_err(|e| format!("TryChangePlaybackPositionAsync failed: {e}"))?
+                    .get()
+                    .map_err(|e| format!("ChangePlaybackPosition await failed: {e}"))?;
             }
         }
 
