@@ -88,8 +88,8 @@ impl<
         self.settings.save(settings);
     }
 
-    pub fn apply_startup(&self, enabled: bool) -> Result<(), String> {
-        self.startup.set_run_at_login(enabled)
+    pub fn apply_startup(&self, mode: crate::domain::StartupMode) -> Result<(), String> {
+        self.startup.set_startup_mode(mode)
     }
 
     pub fn warmup_romanizer(&self) {
@@ -438,7 +438,7 @@ mod tests {
 
     struct DummyStartup;
     impl StartupPort for DummyStartup {
-        fn set_run_at_login(&self, _enabled: bool) -> Result<(), String> {
+        fn set_startup_mode(&self, _mode: crate::domain::StartupMode) -> Result<(), String> {
             Ok(())
         }
     }

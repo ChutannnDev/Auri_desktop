@@ -1,8 +1,9 @@
 use crate::application::AppServices;
 use crate::domain::lrc::find_active_line_index;
 use crate::domain::{
-    AppSettings, ExpandTrigger, LyricsProviderPort, LyricsSource, MediaAction, MediaSessionPort, MediaSource,
-    MediaState, PillStyle, RomajiMode, RomanizerPort, SettingsPort, StartupPort, TrackLyrics,
+    AppSettings, ExpandTrigger, LyricsProviderPort, LyricsSource, MediaAction, MediaSessionPort,
+    MediaSource, MediaState, PillStyle, RomajiMode, RomanizerPort, SettingsPort, StartupMode,
+    StartupPort, TrackLyrics,
 };
 use crate::presentation::monitors::{
     enable_per_monitor_dpi, enumerate_monitors, get_monitor, monitor_for_point,
@@ -120,7 +121,7 @@ struct UiController {
     settings_shared: Arc<Mutex<SettingsSharedState>>,
     control_tx: mpsc::Sender<MediaAction>,
     save_settings: Box<dyn Fn(&AppSettings)>,
-    _apply_startup: Box<dyn Fn(bool)>,
+    _apply_startup: Box<dyn Fn(StartupMode)>,
     is_hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<UiAction>,
@@ -974,6 +975,9 @@ where
     enable_per_monitor_dpi();
 
     let initial_settings = services.load_settings();
+    if initial_settings.startup_mode.runs_at_login() {
+        let _ = services.apply_startup(initial_settings.startup_mode);
+    }
     let shared = Arc::new(Mutex::new(SharedBackendState {
         media_source: initial_settings.media_source,
         lyrics_choices: initial_settings.lyrics_choices.clone(),

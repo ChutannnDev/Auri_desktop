@@ -182,7 +182,7 @@ pub struct SettingsSharedState {
 
 pub struct SettingsCallbacks {
     pub save_settings: Box<dyn Fn(&AppSettings)>,
-    pub apply_startup: Box<dyn Fn(bool)>,
+    pub apply_startup: Box<dyn Fn(StartupMode)>,
 }
 
 struct SettingsWinController {
@@ -2060,7 +2060,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
 
                     win.open_dropdown = None;
-                    let mut startup_change: Option<bool> = None;
+                    let mut startup_change: Option<StartupMode> = None;
                     let saved_copy = {
                         let mut g = win.shared.lock().unwrap();
                         let track_key = g.current_track_key.clone();
@@ -2068,18 +2068,13 @@ unsafe extern "system" fn settings_wnd_proc(
                         match act {
                             SettingsAction::SetStartupMode(mode) => {
                                 s.set_startup_mode(mode);
-                                startup_change = Some(mode.runs_at_login());
+                                startup_change = Some(mode);
                             }
                             SettingsAction::SetExpandTrigger(v) => {
                                 s.expand_trigger = v;
                             }
                             SettingsAction::ToggleHideIdle => {
                                 s.hide_when_idle = !s.hide_when_idle;
-                                if !s.hide_when_idle
-                                    && s.startup_mode == StartupMode::WhenMediaPlays
-                                {
-                                    s.startup_mode = StartupMode::AtLogin;
-                                }
                             }
                             SettingsAction::PrevMonitor => {
                                 let (_, count) = get_monitor(0);
@@ -2202,8 +2197,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         Arc::clone(&g.settings)
                     };
 
-                    if let Some(enabled) = startup_change {
-                        (win.callbacks.apply_startup)(enabled);
+                    if let Some(mode) = startup_change {
+                        (win.callbacks.apply_startup)(mode);
                     }
                     (win.callbacks.save_settings)(&saved_copy);
                     return Outcome::Repaint(win.island_hwnd, false);

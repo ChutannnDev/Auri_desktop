@@ -87,10 +87,6 @@ impl StartupMode {
     pub fn runs_at_login(self) -> bool {
         !matches!(self, Self::Off)
     }
-
-    pub fn hides_when_idle(self) -> bool {
-        matches!(self, Self::WhenMediaPlays)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -505,9 +501,6 @@ impl AppSettings {
             self.startup_mode = StartupMode::AtLogin;
         }
         self.start_with_windows = self.startup_mode.runs_at_login();
-        if self.startup_mode.hides_when_idle() {
-            self.hide_when_idle = true;
-        }
         self.island_scale_pct = self.island_scale_pct.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
         self.opacity_pct = self.opacity_pct.clamp(OPACITY_MIN_PCT, OPACITY_MAX_PCT);
         self.lyrics_font_px = self.lyrics_font_px.clamp(FONT_MIN_PX, FONT_MAX_PX);
@@ -521,13 +514,10 @@ impl AppSettings {
     pub fn set_startup_mode(&mut self, mode: StartupMode) {
         self.startup_mode = mode;
         self.start_with_windows = mode.runs_at_login();
-        if mode.hides_when_idle() {
-            self.hide_when_idle = true;
-        }
     }
 
     pub fn should_hide_when_idle(&self) -> bool {
-        self.hide_when_idle || self.startup_mode.hides_when_idle()
+        self.hide_when_idle
     }
 
     #[cfg(test)]
@@ -733,7 +723,7 @@ pub trait SettingsPort: Send + Sync + 'static {
 }
 
 pub trait StartupPort: Send + Sync + 'static {
-    fn set_run_at_login(&self, enabled: bool) -> Result<(), String>;
+    fn set_startup_mode(&self, mode: StartupMode) -> Result<(), String>;
 }
 
 #[cfg(test)]
@@ -851,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_mode_migrates_legacy_flag_and_enables_idle_hide() {
+    fn startup_mode_migrates_legacy_flag_without_forcing_idle_hide() {
         let legacy = AppSettings::from_json_str(r#"{"start_with_windows":true}"#);
         assert_eq!(legacy.startup_mode, StartupMode::AtLogin);
         assert!(legacy.start_with_windows);
@@ -860,13 +850,13 @@ mod tests {
         let mut s = AppSettings::default();
         s.set_startup_mode(StartupMode::WhenMediaPlays);
         assert!(s.start_with_windows);
-        assert!(s.hide_when_idle);
-        assert!(s.should_hide_when_idle());
+        assert!(!s.hide_when_idle);
+        assert!(!s.should_hide_when_idle());
 
         let saved = serde_json::to_string(&s).unwrap();
         let reloaded = AppSettings::from_json_str(&saved);
         assert_eq!(reloaded.startup_mode, StartupMode::WhenMediaPlays);
-        assert!(reloaded.should_hide_when_idle());
+        assert!(!reloaded.should_hide_when_idle());
 
         s.set_startup_mode(StartupMode::Off);
         assert!(!s.start_with_windows);
