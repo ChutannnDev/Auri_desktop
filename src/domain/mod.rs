@@ -309,8 +309,10 @@ pub enum LyricsSource {
     Amll,
     Kugou,
     Netease,
+    QqMusic,
     #[default]
     Lrclib,
+    Musixmatch,
     /// Pushed by Spotify through the bridge.
     Spotify,
 }
@@ -321,7 +323,9 @@ impl LyricsSource {
             Self::Amll => "AMLL",
             Self::Kugou => "Kugou",
             Self::Netease => "NetEase",
+            Self::QqMusic => "QQ Music",
             Self::Lrclib => "LRCLIB",
+            Self::Musixmatch => "Musixmatch",
             Self::Spotify => "Spotify",
         }
     }

@@ -555,6 +555,21 @@ pub fn rank_lyrics(
         let (split_lines, piece_quality) = word_detail(&c.lines);
         // Mostly whole-line stamps are line timing, whatever the format says.
         let word_timed = split_lines > 5;
+        // Best fraction (0..=10) of lines confirmed in both text and timing by another source.
+        let lyric_accuracy = candidates
+            .iter()
+            .enumerate()
+            .filter(|&(j, other)| j != i && other.record.source != c.record.source)
+            .map(|(_, other)| {
+                let (shared, within) = compare(&c.keys, &other.keys, AGREE_MS);
+                if has_enough_shared(&c.keys, shared) && within * 2 >= shared {
+                    within * 10 / c.keys.len().max(1)
+                } else {
+                    0
+                }
+            })
+            .max()
+            .unwrap_or(0);
         let duration_off = match (target_duration, c.record.duration) {
             (Some(t), Some(d)) => ((t - d).abs() * 1000.0) as i64,
             _ => 0,
@@ -565,6 +580,7 @@ pub fn rank_lyrics(
             right_title,
             !contradicted,
             word_timed,
+            lyric_accuracy,
             credited,
             !is_templated(c),
             support[i],

@@ -12,7 +12,9 @@ use infrastructure::amll_adapter::{AmllTtmlAdapter, CompositeLyricsAdapter};
 use infrastructure::error_log;
 use infrastructure::kugou_adapter::KugouLyricsAdapter;
 use infrastructure::lrclib_adapter::LrclibAdapter;
+use infrastructure::musixmatch_adapter::MusixmatchLyricsAdapter;
 use infrastructure::netease_adapter::NeteaseLyricsAdapter;
+use infrastructure::qqmusic_adapter::QqMusicLyricsAdapter;
 use infrastructure::romanizer_adapter::OfflineRomanizerAdapter;
 use infrastructure::settings_store::JsonSettingsStore;
 use infrastructure::single_instance::SingleInstanceGuard;
@@ -36,7 +38,9 @@ fn main() {
         Box::new(AmllTtmlAdapter::new()),
         Box::new(KugouLyricsAdapter::new()),
         Box::new(NeteaseLyricsAdapter::new()),
+        Box::new(QqMusicLyricsAdapter::new()),
         Box::new(LrclibAdapter::new()),
+        Box::new(MusixmatchLyricsAdapter::new()),
     ];
     let lyrics_provider = CompositeLyricsAdapter::new(providers);
 
