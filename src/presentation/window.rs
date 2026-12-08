@@ -49,6 +49,8 @@ const TIMER_FRAME: usize = 1;
 const TIMER_TOPMOST: usize = 2;
 const TIMER_HOVER_EXPAND: usize = 3;
 const TIMER_HOVER_COLLAPSE: usize = 4;
+const TIMER_TOOLTIP: usize = 5;
+const TOOLTIP_DELAY_MS: u32 = 500;
 
 struct SharedBackendState {
     media: Option<Arc<MediaState>>,
@@ -122,8 +124,11 @@ struct UiController {
     is_hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<UiAction>,
+    tooltip_ready: bool,
+    seeking_bar: Option<(f32, f32)>,
+    seek_preview_ms: Option<i64>,
     hits: Vec<HitRegion>,
-    start_time: Instant,
+    anim_time_sec: f32,
     timer_ms: u32,
     morph_t: f32,
     last_active_idx: Option<usize>,
@@ -146,6 +151,17 @@ thread_local! {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn seek_ms_from_x(x: f32, left: f32, right: f32, duration_ms: i64) -> i64 {
+    if duration_ms <= 0 {
+        return 0;
+    }
+    let span = (right - left).max(1.0);
+    let t = ((x - left) / span).clamp(0.0, 1.0);
+    ((t as f64) * (duration_ms as f64))
+        .round()
+        .clamp(0.0, duration_ms as f64) as i64
 }
 
 fn enforce_topmost(hwnd: HWND) {
@@ -235,8 +251,9 @@ fn repaint_now(hwnd: HWND) {
             invalidate_settings_if_open();
         }
 
+        let display_ms = ui.seek_preview_ms.unwrap_or(display_ms);
         let is_idle = media.is_none();
-        let is_expanded = settings.pinned_expanded || ui.is_hovered;
+        let is_expanded = settings.pinned_expanded || ui.is_hovered || ui.seeking_bar.is_some();
         let should_hide = settings.hide_when_idle && is_idle && !is_expanded;
 
         if should_hide {
@@ -260,6 +277,9 @@ fn repaint_now(hwnd: HWND) {
         let now = Instant::now();
         let dt = now.duration_since(ui.last_tick_instant).as_secs_f32().clamp(0.001, 0.05);
         ui.last_tick_instant = now;
+        if is_playing {
+            ui.anim_time_sec += dt;
+        }
 
         let target_t = if is_expanded { 1.0f32 } else { 0.0f32 };
         let morph_speed = 1.0 - (-dt * 18.0).exp();
@@ -399,7 +419,9 @@ fn repaint_now(hwnd: HWND) {
             dst_y,
             lyric_slide_px: ui.lyric_slide_px,
             hovered_action: ui.hovered_action,
-            anim_time_sec: ui.start_time.elapsed().as_secs_f32(),
+            show_tooltip: ui.tooltip_ready,
+            seeking: ui.seeking_bar.is_some(),
+            anim_time_sec: ui.anim_time_sec,
         };
 
         ui.hits = ui.renderer.render_to_window(hwnd, &snap);
@@ -533,14 +555,35 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_HOVER_COLLAPSE => {
                     let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
                     UI_STATE.with(|c| {
                         if let Some(ui) = c.borrow_mut().as_mut() {
                             ui.is_hovered = false;
                             ui.hovered_action = None;
+                            ui.tooltip_ready = false;
                             ui.dirty = true;
                         }
                     });
                     repaint_now(hwnd);
+                }
+                TIMER_TOOLTIP => {
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                    let mut show = false;
+                    UI_STATE.with(|c| {
+                        if let Some(ui) = c.borrow_mut().as_mut() {
+                            if ui
+                                .hovered_action
+                                .is_some_and(|a| a != UiAction::SeekBar)
+                            {
+                                ui.tooltip_ready = true;
+                                ui.dirty = true;
+                                show = true;
+                            }
+                        }
+                    });
+                    if show {
+                        repaint_now(hwnd);
+                    }
                 }
                 _ => {}
             }
@@ -553,6 +596,24 @@ unsafe extern "system" fn wnd_proc(
 
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
+                    if let Some((bar_l, bar_r)) = ui.seeking_bar {
+                        let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
+                        let dur_ms = ui
+                            .shared
+                            .lock()
+                            .unwrap()
+                            .media
+                            .as_ref()
+                            .map(|m| m.duration_ms)
+                            .unwrap_or(0);
+                        let next_ms = seek_ms_from_x(x, bar_l, bar_r, dur_ms);
+                        if ui.seek_preview_ms != Some(next_ms) {
+                            ui.seek_preview_ms = Some(next_ms);
+                            ui.dirty = true;
+                            need_repaint = true;
+                        }
+                        return;
+                    }
                     if ui.drag_pending || ui.drag_active {
                         let mut pt = POINT::default();
                         if GetCursorPos(&mut pt).is_ok() {
@@ -615,6 +676,11 @@ unsafe extern "system" fn wnd_proc(
                         .map(|h| h.action);
                     if new_hov != ui.hovered_action {
                         ui.hovered_action = new_hov;
+                        ui.tooltip_ready = false;
+                        let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                        if new_hov.is_some_and(|a| a != UiAction::SeekBar) {
+                            let _ = SetTimer(hwnd, TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None);
+                        }
                         ui.dirty = true;
                         need_repaint = true;
                     }
@@ -631,10 +697,12 @@ unsafe extern "system" fn wnd_proc(
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
                     ui.tracking_mouse = false;
-                    if ui.drag_pending || ui.drag_active {
+                    if ui.drag_pending || ui.drag_active || ui.seeking_bar.is_some() {
                         return;
                     }
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
                     ui.hovered_action = None;
+                    ui.tooltip_ready = false;
                     let pinned = ui.settings_shared.lock().unwrap().settings.pinned_expanded;
                     if !pinned {
                         let _ = SetTimer(hwnd, TIMER_HOVER_COLLAPSE, 300, None);
@@ -659,6 +727,8 @@ unsafe extern "system" fn wnd_proc(
 
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                    ui.tooltip_ready = false;
                     let (pinned, is_floating) = {
                         let sg = ui.settings_shared.lock().unwrap();
                         (
@@ -701,29 +771,21 @@ unsafe extern "system" fn wnd_proc(
                                 let _ = ui.control_tx.send(MediaAction::Next);
                             }
                             UiAction::SeekBar => {
-                                let ratio = ((x - hit.left) / (hit.right - hit.left).max(1.0))
-                                    .clamp(0.0, 1.0);
-                                let target_ms = {
-                                    let mut guard = ui.shared.lock().unwrap();
-                                    if let Some(m) = guard.media.as_ref() {
-                                        if m.duration_ms > 0 {
-                                            let ms = (ratio as f64 * m.duration_ms as f64).round()
-                                                as i64;
-                                            guard.anchor_ms = ms;
-                                            guard.anchor_instant = Instant::now();
-                                            guard.dirty = true;
-                                            Some(ms)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some(ms) = target_ms {
-                                    let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                                let dur_ms = ui
+                                    .shared
+                                    .lock()
+                                    .unwrap()
+                                    .media
+                                    .as_ref()
+                                    .map(|m| m.duration_ms)
+                                    .unwrap_or(0);
+                                if dur_ms > 0 {
+                                    ui.seeking_bar = Some((hit.left, hit.right));
+                                    ui.seek_preview_ms =
+                                        Some(seek_ms_from_x(x, hit.left, hit.right, dur_ms));
                                     ui.dirty = true;
                                     changed = true;
+                                    begin_capture = true;
                                 }
                             }
                             UiAction::CycleRomaji => {
@@ -806,6 +868,19 @@ unsafe extern "system" fn wnd_proc(
                 let Some(ui) = borrow.as_mut() else {
                     return (false, false);
                 };
+                if ui.seeking_bar.take().is_some() {
+                    if let Some(ms) = ui.seek_preview_ms.take() {
+                        {
+                            let mut guard = ui.shared.lock().unwrap();
+                            guard.anchor_ms = ms;
+                            guard.anchor_instant = Instant::now();
+                            guard.dirty = true;
+                        }
+                        let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                    }
+                    ui.dirty = true;
+                    return (true, true);
+                }
                 if !ui.drag_pending && !ui.drag_active {
                     return (false, false);
                 }
@@ -837,8 +912,22 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            let mut need_repaint = false;
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
+                    if ui.seeking_bar.take().is_some() {
+                        if let Some(ms) = ui.seek_preview_ms.take() {
+                            {
+                                let mut guard = ui.shared.lock().unwrap();
+                                guard.anchor_ms = ms;
+                                guard.anchor_instant = Instant::now();
+                                guard.dirty = true;
+                            }
+                            let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                        }
+                        ui.dirty = true;
+                        need_repaint = true;
+                    }
                     if ui.drag_active {
                         let snapshot = Arc::clone(&ui.settings_shared.lock().unwrap().settings);
                         (ui.save_settings)(&snapshot);
@@ -847,6 +936,9 @@ unsafe extern "system" fn wnd_proc(
                     ui.drag_active = false;
                 }
             });
+            if need_repaint {
+                repaint_now(hwnd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1158,8 +1250,11 @@ where
                 is_hovered: false,
                 tracking_mouse: false,
                 hovered_action: None,
+                tooltip_ready: false,
+                seeking_bar: None,
+                seek_preview_ms: None,
                 hits: Vec::new(),
-                start_time: Instant::now(),
+                anim_time_sec: 0.0,
                 timer_ms: 250,
                 morph_t: if initial_settings.pinned_expanded {
                     1.0

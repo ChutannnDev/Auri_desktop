@@ -13,16 +13,16 @@ pub const OFFSET_STEP_MS: i64 = 200;
 pub const SONG_OFFSET_MIN_MS: i64 = -5000;
 pub const SONG_OFFSET_MAX_MS: i64 = 5000;
 
-pub const SCALE_MIN_PCT: u32 = 80;
-pub const SCALE_MAX_PCT: u32 = 130;
-pub const SCALE_STEP_PCT: u32 = 5;
+pub const SCALE_MIN_PCT: u32 = 50;
+pub const SCALE_MAX_PCT: u32 = 250;
+pub const SCALE_STEP_PCT: u32 = 1;
 
-pub const OPACITY_MIN_PCT: u32 = 50;
+pub const OPACITY_MIN_PCT: u32 = 0;
 pub const OPACITY_MAX_PCT: u32 = 100;
-pub const OPACITY_STEP_PCT: u32 = 4;
+pub const OPACITY_STEP_PCT: u32 = 1;
 
-pub const FONT_MIN_PX: u32 = 13;
-pub const FONT_MAX_PX: u32 = 22;
+pub const FONT_MIN_PX: u32 = 8;
+pub const FONT_MAX_PX: u32 = 48;
 
 pub const ACCENT_PRESETS: [([u8; 3], &str); 6] = [
     ([30, 215, 96], "Spotify"),

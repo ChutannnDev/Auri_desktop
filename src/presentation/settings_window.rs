@@ -26,18 +26,28 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, PostMessageW, RegisterClassW,
-    SendMessageW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST,
-    IDC_ARROW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowRect, IsZoomed,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, MINMAXINFO, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE,
+    WM_NCPAINT, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
 pub const WM_APP_SETTINGS_CHANGED: u32 = 0x8002;
 pub const WM_APP_TOGGLE_CLICK_THROUGH: u32 = 0x8003;
+const TIMER_SETTINGS_TOOLTIP: usize = 1;
+const TOOLTIP_DELAY_MS: u32 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -73,7 +83,42 @@ enum DropdownId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliderKind {
+    Scale,
+    Opacity,
+    FontSize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SliderHit {
+    kind: SliderKind,
+    track_left: f32,
+    track_right: f32,
+    top: f32,
+    bottom: f32,
+    min: u32,
+    max: u32,
+}
+
+impl SliderHit {
+    fn contains(&self, x: f32, y: f32, pad: f32) -> bool {
+        x >= self.track_left - pad
+            && x <= self.track_right + pad
+            && y >= self.top
+            && y <= self.bottom
+    }
+}
+
+fn slider_value_from_x(x: f32, track_left: f32, track_right: f32, min: u32, max: u32) -> u32 {
+    let span = (track_right - track_left).max(1.0);
+    let t = ((x - track_left) / span).clamp(0.0, 1.0);
+    let val = min as f32 + t * (max - min) as f32;
+    (val.round() as u32).clamp(min, max)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsAction {
+    ToggleMaximize,
     Close,
     QuitApp,
     SelectTab(SettingsTab),
@@ -147,7 +192,11 @@ struct SettingsWinController {
     tab: SettingsTab,
     open_dropdown: Option<DropdownId>,
     hovered: Option<SettingsAction>,
+    tooltip_ready: bool,
+    hovered_slider: Option<SliderKind>,
+    dragging_slider: Option<SliderHit>,
     hits: Vec<SettingsHit>,
+    sliders: Vec<SliderHit>,
     scale: f32,
     _d2d: ID2D1Factory,
     _dw: IDWriteFactory,
@@ -157,6 +206,7 @@ struct SettingsWinController {
     fmt_nav: IDWriteTextFormat,
     fmt_label: IDWriteTextFormat,
     fmt_val: IDWriteTextFormat,
+    fmt_tooltip: IDWriteTextFormat,
     fmt_hint: IDWriteTextFormat,
 }
 
@@ -194,8 +244,8 @@ pub fn open_or_focus_settings(
     let mon_idx = shared.lock().map(|g| g.settings.monitor_index).unwrap_or(0);
     let (mon, _) = get_monitor(mon_idx);
     let s = mon.dpi_scale;
-    let w_px = (500.0 * s).round() as i32;
-    let h_px = (470.0 * s).round() as i32;
+    let w_px = (540.0 * s).round() as i32;
+    let h_px = (480.0 * s).round() as i32;
     let x = mon.left + (mon.width - w_px) / 2;
     let y = mon.top + (mon.height - h_px) / 2;
 
@@ -284,6 +334,16 @@ pub fn open_or_focus_settings(
         ) else {
             return;
         };
+        let Ok(fmt_tooltip) = make_text_format(
+            &dw,
+            9.5 * s,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        ) else {
+            return;
+        };
         let Ok(fmt_hint) = make_text_format(
             &dw,
             10.5 * s,
@@ -300,7 +360,7 @@ pub fn open_or_focus_settings(
             WS_EX_TOPMOST,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_POPUP,
+            WS_POPUP | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
             x,
             y,
             w_px,
@@ -322,7 +382,11 @@ pub fn open_or_focus_settings(
                 tab: SettingsTab::Behavior,
                 open_dropdown: None,
                 hovered: None,
+                tooltip_ready: false,
+                hovered_slider: None,
+                dragging_slider: None,
                 hits: Vec::new(),
+                sliders: Vec::new(),
                 scale: s,
                 _d2d: d2d,
                 _dw: dw,
@@ -332,10 +396,20 @@ pub fn open_or_focus_settings(
                 fmt_nav,
                 fmt_label,
                 fmt_val,
+                fmt_tooltip,
                 fmt_hint,
             });
         });
 
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -605,9 +679,107 @@ impl SettingsWinController {
         }
     }
 
+    fn draw_maximize_btn(&mut self, rect: D2D_RECT_F, maximized: bool) {
+        let s = self.scale;
+        let hov = self.hovered == Some(SettingsAction::ToggleMaximize);
+        let bg = if hov {
+            rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.08)
+        };
+        let fg = rgba(1.0, 1.0, 1.0, 0.92);
+        let r = 8.0 * s;
+        unsafe {
+            self.dc_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: r,
+                    radiusY: r,
+                },
+                self.set_brush(bg),
+            );
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            let stroke = (1.3 * s).max(1.0);
+            if maximized {
+                let sz = 7.2 * s;
+                let off = 2.0 * s;
+                let back = D2D_RECT_F {
+                    left: cx - sz * 0.5 + off * 0.5,
+                    top: cy - sz * 0.5 - off * 0.5,
+                    right: cx + sz * 0.5 + off * 0.5,
+                    bottom: cy + sz * 0.5 - off * 0.5,
+                };
+                self.dc_rt
+                    .DrawRectangle(&back, self.set_brush(fg), stroke, None);
+                let front = D2D_RECT_F {
+                    left: cx - sz * 0.5 - off * 0.5,
+                    top: cy - sz * 0.5 + off * 0.5,
+                    right: cx + sz * 0.5 - off * 0.5,
+                    bottom: cy + sz * 0.5 + off * 0.5,
+                };
+                let fill_bg = if hov {
+                    rgba(0.18, 0.19, 0.21, 1.0)
+                } else {
+                    rgba(0.10, 0.11, 0.13, 1.0)
+                };
+                self.dc_rt.FillRectangle(&front, self.set_brush(fill_bg));
+                self.dc_rt
+                    .DrawRectangle(&front, self.set_brush(fg), stroke, None);
+            } else {
+                let half = 4.5 * s;
+                let sq = D2D_RECT_F {
+                    left: cx - half,
+                    top: cy - half,
+                    right: cx + half,
+                    bottom: cy + half,
+                };
+                self.dc_rt
+                    .DrawRectangle(&sq, self.set_brush(fg), stroke, None);
+            }
+        }
+        self.hits.push(SettingsHit {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            action: SettingsAction::ToggleMaximize,
+        });
+    }
+
+    fn apply_slider_value(&self, kind: SliderKind, value: u32) -> bool {
+        let mut g = self.shared.lock().unwrap();
+        let s = Arc::make_mut(&mut g.settings);
+        match kind {
+            SliderKind::Scale => {
+                let next = value.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
+                if s.island_scale_pct != next {
+                    s.island_scale_pct = next;
+                    return true;
+                }
+            }
+            SliderKind::Opacity => {
+                let next = value.clamp(OPACITY_MIN_PCT, OPACITY_MAX_PCT);
+                if s.opacity_pct != next {
+                    s.opacity_pct = next;
+                    return true;
+                }
+            }
+            SliderKind::FontSize => {
+                let next = value.clamp(FONT_MIN_PX, FONT_MAX_PX);
+                if s.lyrics_font_px != next {
+                    s.lyrics_font_px = next;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn paint(&mut self, hdc: windows::Win32::Graphics::Gdi::HDC, w: i32, h: i32) {
         let s = self.scale;
         self.hits.clear();
+        self.sliders.clear();
 
         let (settings, click_through, track_title, track_key, shown_source, sources) = {
             let g = self.shared.lock().unwrap();
@@ -657,6 +829,8 @@ impl SettingsWinController {
                 None,
             );
 
+            let maximized = IsZoomed(self.hwnd).as_bool();
+
             // Header bar (height 44*s)
             self.draw_text(
                 "Auri Settings",
@@ -664,10 +838,19 @@ impl SettingsWinController {
                 D2D_RECT_F {
                     left: 18.0 * s,
                     top: 8.0 * s,
-                    right: wf - 50.0 * s,
+                    right: wf - 84.0 * s,
                     bottom: 38.0 * s,
                 },
                 rgba(1.0, 1.0, 1.0, 0.96),
+            );
+            self.draw_maximize_btn(
+                D2D_RECT_F {
+                    left: wf - 70.0 * s,
+                    top: 10.0 * s,
+                    right: wf - 44.0 * s,
+                    bottom: 34.0 * s,
+                },
+                maximized,
             );
             self.draw_pill_btn(
                 D2D_RECT_F {
@@ -769,7 +952,7 @@ impl SettingsWinController {
 
             // Right content area
             let cl = rail_w + 16.0 * s;
-            let cr = wf - 18.0 * s;
+            let cr = (wf - 18.0 * s).min(cl + 760.0 * s);
             let mut y = 58.0 * s;
             let row_h = 44.0 * s;
             let mut open_anchor: Option<(DropdownId, D2D_RECT_F)> = None;
@@ -878,22 +1061,32 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 150.0 * s, "Island size");
-                    self.draw_stepper(
+                    self.draw_slider_row(
+                        cl,
                         cr,
                         y,
+                        "Island size",
+                        settings.island_scale_pct,
+                        SCALE_MIN_PCT,
+                        SCALE_MAX_PCT,
                         &format!("{}%", settings.island_scale_pct),
+                        SliderKind::Scale,
                         SettingsAction::ScaleMinus,
                         SettingsAction::ScalePlus,
                         accent,
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 150.0 * s, "Opacity");
-                    self.draw_stepper(
+                    self.draw_slider_row(
+                        cl,
                         cr,
                         y,
+                        "Opacity",
+                        settings.opacity_pct,
+                        OPACITY_MIN_PCT,
+                        OPACITY_MAX_PCT,
                         &format!("{}%", settings.opacity_pct),
+                        SliderKind::Opacity,
                         SettingsAction::OpacityMinus,
                         SettingsAction::OpacityPlus,
                         accent,
@@ -1026,11 +1219,16 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 150.0 * s, "Font size");
-                    self.draw_stepper(
+                    self.draw_slider_row(
+                        cl,
                         cr,
                         y,
+                        "Font size",
+                        settings.lyrics_font_px,
+                        FONT_MIN_PX,
+                        FONT_MAX_PX,
                         &format!("{}px", settings.lyrics_font_px),
+                        SliderKind::FontSize,
                         SettingsAction::FontMinus,
                         SettingsAction::FontPlus,
                         accent,
@@ -1279,6 +1477,10 @@ impl SettingsWinController {
                 self.draw_dropdown_popup(anchor, &items, hf, accent);
             }
 
+            if self.tooltip_ready && self.open_dropdown.is_none() {
+                self.draw_header_tooltip(wf, maximized);
+            }
+
             let _ = self.dc_rt.EndDraw(None, None);
         }
     }
@@ -1295,6 +1497,182 @@ impl SettingsWinController {
             },
             rgba(1.0, 1.0, 1.0, 0.88),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider_row(
+        &mut self,
+        cl: f32,
+        cr: f32,
+        top: f32,
+        label: &str,
+        value: u32,
+        min: u32,
+        max: u32,
+        value_label: &str,
+        kind: SliderKind,
+        minus: SettingsAction,
+        plus: SettingsAction,
+        accent: D2D1_COLOR_F,
+    ) {
+        let s = self.scale;
+        self.draw_row_label(cl, top, cl + 98.0 * s, label);
+
+        let track_left = cl + 104.0 * s;
+        let track_right = (cr - 118.0 * s).max(track_left + 40.0 * s);
+        let cy = top + 17.0 * s;
+        let track_h = 4.0 * s;
+        let track_r = track_h * 0.5;
+        let span = (max - min).max(1) as f32;
+        let t = ((value.clamp(min, max) - min) as f32 / span).clamp(0.0, 1.0);
+        let thumb_x = track_left + t * (track_right - track_left);
+        let is_active = self.dragging_slider.map(|d| d.kind) == Some(kind)
+            || self.hovered_slider == Some(kind);
+
+        unsafe {
+            self.dc_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: track_left,
+                        top: cy - track_r,
+                        right: track_right,
+                        bottom: cy + track_r,
+                    },
+                    radiusX: track_r,
+                    radiusY: track_r,
+                },
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.14)),
+            );
+            if thumb_x > track_left + 0.5 {
+                self.dc_rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: track_left,
+                            top: cy - track_r,
+                            right: thumb_x,
+                            bottom: cy + track_r,
+                        },
+                        radiusX: track_r,
+                        radiusY: track_r,
+                    },
+                    self.set_brush(accent),
+                );
+            }
+            if is_active {
+                self.dc_rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: thumb_x, y: cy },
+                        radiusX: 10.0 * s,
+                        radiusY: 10.0 * s,
+                    },
+                    self.set_brush(rgba(accent.r, accent.g, accent.b, 0.28)),
+                );
+            }
+            let thumb_r = if is_active { 7.0 * s } else { 6.0 * s };
+            self.dc_rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: thumb_x, y: cy },
+                    radiusX: thumb_r,
+                    radiusY: thumb_r,
+                },
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.98)),
+            );
+        }
+
+        self.sliders.push(SliderHit {
+            kind,
+            track_left,
+            track_right,
+            top: top + 2.0 * s,
+            bottom: top + 32.0 * s,
+            min,
+            max,
+        });
+
+        self.draw_pill_btn(
+            D2D_RECT_F {
+                left: cr - 108.0 * s,
+                top: top + 4.0 * s,
+                right: cr - 84.0 * s,
+                bottom: top + 30.0 * s,
+            },
+            "−",
+            minus,
+            false,
+            accent,
+        );
+        self.draw_text(
+            value_label,
+            &self.fmt_val,
+            D2D_RECT_F {
+                left: cr - 82.0 * s,
+                top: top + 4.0 * s,
+                right: cr - 26.0 * s,
+                bottom: top + 30.0 * s,
+            },
+            rgba(1.0, 1.0, 1.0, 0.92),
+        );
+        self.draw_pill_btn(
+            D2D_RECT_F {
+                left: cr - 24.0 * s,
+                top: top + 4.0 * s,
+                right: cr,
+                bottom: top + 30.0 * s,
+            },
+            "+",
+            plus,
+            false,
+            accent,
+        );
+    }
+
+    fn draw_header_tooltip(&self, wf: f32, maximized: bool) {
+        let Some(act) = self.hovered else {
+            return;
+        };
+        let label = match act {
+            SettingsAction::ToggleMaximize => {
+                if maximized {
+                    "Restore"
+                } else {
+                    "Maximize"
+                }
+            }
+            SettingsAction::Close => "Close",
+            _ => return,
+        };
+        let Some(hit) = self.hits.iter().find(|h| h.action == act) else {
+            return;
+        };
+        let s = self.scale;
+        let tip_w = (label.len() as f32 * 5.4 + 12.0) * s;
+        let tip_h = 18.0 * s;
+        let cx = (hit.left + hit.right) * 0.5;
+        let pad = 6.0 * s;
+        let left = (cx - tip_w * 0.5).clamp(pad, (wf - pad - tip_w).max(pad));
+        let top = hit.bottom + 4.0 * s;
+        let rect = D2D_RECT_F {
+            left,
+            top,
+            right: left + tip_w,
+            bottom: top + tip_h,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: 3.5 * s,
+            radiusY: 3.5 * s,
+        };
+        unsafe {
+            self.dc_rt
+                .FillRoundedRectangle(&rr, self.set_brush(rgba(0.11, 0.115, 0.14, 0.96)));
+            self.dc_rt.DrawRoundedRectangle(
+                &rr,
+                self.set_brush(rgba(1.0, 1.0, 1.0, 0.24)),
+                1.0,
+                None,
+            );
+        }
+        self.draw_text(label, &self.fmt_tooltip, rect, rgba(1.0, 1.0, 1.0, 0.94));
     }
 
     fn draw_stepper(
@@ -1352,11 +1730,143 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCPAINT => LRESULT(0),
+        WM_NCACTIVATE => LRESULT(1),
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let scale = SETTINGS_WIN.with(|c| c.borrow().as_ref().map(|w| w.scale).unwrap_or(1.0));
+            mmi.ptMinTrackSize.x = (480.0 * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (450.0 * scale).round() as i32;
+
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let screen_x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let x = (screen_x - rc.left) as f32;
+                let y = (screen_y - rc.top) as f32;
+                let w = (rc.right - rc.left) as f32;
+                let h = (rc.bottom - rc.top) as f32;
+                let maximized = IsZoomed(hwnd).as_bool();
+
+                let (scale, on_hit) = SETTINGS_WIN.with(|c| {
+                    if let Some(win) = c.borrow().as_ref() {
+                        let pad = 8.0 * win.scale;
+                        let hit = win.hits.iter().any(|h| h.contains(x, y))
+                            || win.sliders.iter().any(|sl| sl.contains(x, y, pad));
+                        (win.scale, hit)
+                    } else {
+                        (1.0, false)
+                    }
+                });
+
+                if !maximized {
+                    let b = (7.0 * scale).max(6.0);
+                    let left = x < b;
+                    let right = x >= w - b;
+                    let top = y < b;
+                    let bottom = y >= h - b;
+                    if top && left {
+                        return LRESULT(HTTOPLEFT as isize);
+                    }
+                    if top && right {
+                        return LRESULT(HTTOPRIGHT as isize);
+                    }
+                    if bottom && left {
+                        return LRESULT(HTBOTTOMLEFT as isize);
+                    }
+                    if bottom && right {
+                        return LRESULT(HTBOTTOMRIGHT as isize);
+                    }
+                    if left {
+                        return LRESULT(HTLEFT as isize);
+                    }
+                    if right {
+                        return LRESULT(HTRIGHT as isize);
+                    }
+                    if top {
+                        return LRESULT(HTTOP as isize);
+                    }
+                    if bottom {
+                        return LRESULT(HTBOTTOM as isize);
+                    }
+                }
+
+                if y <= 44.0 * scale && !on_hit {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                return LRESULT(HTCLIENT as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SIZE => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_NCMOUSEMOVE => {
+            let mut changed = false;
+            SETTINGS_WIN.with(|c| {
+                if let Some(win) = c.borrow_mut().as_mut() {
+                    if win.hovered.is_some() || win.hovered_slider.is_some() || win.tooltip_ready {
+                        let _ = KillTimer(hwnd, TIMER_SETTINGS_TOOLTIP);
+                        win.hovered = None;
+                        win.tooltip_ready = false;
+                        win.hovered_slider = None;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_SETTINGS_TOOLTIP {
+                let _ = KillTimer(hwnd, TIMER_SETTINGS_TOOLTIP);
+                let mut show = false;
+                SETTINGS_WIN.with(|c| {
+                    if let Some(win) = c.borrow_mut().as_mut() {
+                        if matches!(
+                            win.hovered,
+                            Some(SettingsAction::ToggleMaximize | SettingsAction::Close)
+                        ) {
+                            win.tooltip_ready = true;
+                            show = true;
+                        }
+                    }
+                });
+                if show {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+            let _ = GetClientRect(hwnd, &mut rc);
             SETTINGS_WIN.with(|c| {
                 if let Some(win) = c.borrow_mut().as_mut() {
                     win.paint(hdc, rc.right - rc.left, rc.bottom - rc.top);
@@ -1369,16 +1879,118 @@ unsafe extern "system" fn settings_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut changed = false;
+            let mut notify_island: Option<HWND> = None;
             SETTINGS_WIN.with(|c| {
                 if let Some(win) = c.borrow_mut().as_mut() {
+                    if let Some(sl) = win.dragging_slider {
+                        let val =
+                            slider_value_from_x(x, sl.track_left, sl.track_right, sl.min, sl.max);
+                        if win.apply_slider_value(sl.kind, val) {
+                            changed = true;
+                            notify_island = Some(win.island_hwnd);
+                        }
+                        return;
+                    }
+                    let pad = 8.0 * win.scale;
                     let next = win.hits.iter().rev().find(|h| h.contains(x, y)).map(|h| h.action);
-                    if next != win.hovered {
+                    let next_sl = if win.open_dropdown.is_none() {
+                        win.sliders
+                            .iter()
+                            .find(|sl| sl.contains(x, y, pad))
+                            .map(|sl| sl.kind)
+                    } else {
+                        None
+                    };
+                    if next != win.hovered || next_sl != win.hovered_slider {
+                        if next != win.hovered {
+                            win.tooltip_ready = false;
+                            let _ = KillTimer(hwnd, TIMER_SETTINGS_TOOLTIP);
+                            if matches!(
+                                next,
+                                Some(SettingsAction::ToggleMaximize | SettingsAction::Close)
+                            ) {
+                                let _ = SetTimer(
+                                    hwnd,
+                                    TIMER_SETTINGS_TOOLTIP,
+                                    TOOLTIP_DELAY_MS,
+                                    None,
+                                );
+                            }
+                        }
                         win.hovered = next;
+                        win.hovered_slider = next_sl;
                         changed = true;
                     }
                 }
             });
+            if let Some(island) = notify_island {
+                let _ = PostMessageW(island, WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+            }
             if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let mut ended = false;
+            SETTINGS_WIN.with(|c| {
+                if let Some(win) = c.borrow_mut().as_mut() {
+                    if win.dragging_slider.take().is_some() {
+                        let saved = Arc::clone(&win.shared.lock().unwrap().settings);
+                        (win.callbacks.save_settings)(&saved);
+                        ended = true;
+                    }
+                }
+            });
+            if ended {
+                if msg == WM_LBUTTONUP {
+                    let _ = ReleaseCapture();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let x = pt.x as f32;
+            let y = pt.y as f32;
+            let step: i32 = if delta > 0 { 1 } else { -1 };
+
+            let notify = SETTINGS_WIN.with(|c| {
+                let mut b = c.borrow_mut();
+                let win = b.as_mut()?;
+                if win.open_dropdown.is_some() {
+                    return None;
+                }
+                let pad = 8.0 * win.scale;
+                let sl = win
+                    .sliders
+                    .iter()
+                    .find(|sl| sl.contains(x, y, pad) || (y >= sl.top && y <= sl.bottom))
+                    .copied()?;
+                let cur = {
+                    let g = win.shared.lock().unwrap();
+                    match sl.kind {
+                        SliderKind::Scale => g.settings.island_scale_pct,
+                        SliderKind::Opacity => g.settings.opacity_pct,
+                        SliderKind::FontSize => g.settings.lyrics_font_px,
+                    }
+                };
+                let next = (cur as i32 + step).clamp(sl.min as i32, sl.max as i32) as u32;
+                if win.apply_slider_value(sl.kind, next) {
+                    let saved = Arc::clone(&win.shared.lock().unwrap().settings);
+                    (win.callbacks.save_settings)(&saved);
+                    return Some(win.island_hwnd);
+                }
+                None
+            });
+            if let Some(island) = notify {
+                let _ = PostMessageW(island, WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1389,7 +2001,8 @@ unsafe extern "system" fn settings_wnd_proc(
 
             enum Outcome {
                 None,
-                Drag,
+                StartSlider(HWND),
+                ToggleMaximize,
                 Close,
                 QuitApp(HWND),
                 Repaint(HWND, bool),
@@ -1400,8 +2013,13 @@ unsafe extern "system" fn settings_wnd_proc(
                 let Some(win) = b.as_mut() else {
                     return Outcome::None;
                 };
+                let _ = KillTimer(hwnd, TIMER_SETTINGS_TOOLTIP);
+                win.tooltip_ready = false;
                 if let Some(hit) = win.hits.iter().rev().find(|h| h.contains(x, y)) {
                     let act = hit.action;
+                    if act == SettingsAction::ToggleMaximize {
+                        return Outcome::ToggleMaximize;
+                    }
                     if act == SettingsAction::Close {
                         return Outcome::Close;
                     }
@@ -1576,28 +2194,38 @@ unsafe extern "system" fn settings_wnd_proc(
                     return Outcome::Repaint(win.island_hwnd, false);
                 }
 
-                if y <= 44.0 * win.scale {
-                    return Outcome::Drag;
+                let pad = 8.0 * win.scale;
+                if let Some(sl) = win.sliders.iter().find(|sl| sl.contains(x, y, pad)).copied() {
+                    win.dragging_slider = Some(sl);
+                    win.hovered_slider = Some(sl.kind);
+                    let val = slider_value_from_x(x, sl.track_left, sl.track_right, sl.min, sl.max);
+                    win.apply_slider_value(sl.kind, val);
+                    return Outcome::StartSlider(win.island_hwnd);
                 }
+
                 Outcome::None
             });
 
             match outcome {
+                Outcome::StartSlider(island) => {
+                    SetCapture(hwnd);
+                    let _ = PostMessageW(island, WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                Outcome::ToggleMaximize => {
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 Outcome::Close => {
                     let _ = DestroyWindow(hwnd);
                 }
                 Outcome::QuitApp(island) => {
                     let _ = DestroyWindow(hwnd);
                     let _ = PostMessageW(island, WM_DESTROY, WPARAM(0), LPARAM(0));
-                }
-                Outcome::Drag => {
-                    let _ = ReleaseCapture();
-                    let pt = POINT {
-                        x: x as i32,
-                        y: y as i32,
-                    };
-                    let lpar = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF);
-                    let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(lpar as isize));
                 }
                 Outcome::Repaint(island, toggle_ct) => {
                     if toggle_ct {
@@ -1612,11 +2240,26 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_SETTINGS_TOOLTIP);
             SETTINGS_WIN.with(|c| {
                 *c.borrow_mut() = None;
             });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_maps_track_positions_and_clamps() {
+        assert_eq!(slider_value_from_x(100.0, 100.0, 300.0, 50, 250), 50);
+        assert_eq!(slider_value_from_x(200.0, 100.0, 300.0, 50, 250), 150);
+        assert_eq!(slider_value_from_x(300.0, 100.0, 300.0, 50, 250), 250);
+        assert_eq!(slider_value_from_x(0.0, 100.0, 300.0, 0, 100), 0);
+        assert_eq!(slider_value_from_x(500.0, 100.0, 300.0, 8, 48), 48);
     }
 }
