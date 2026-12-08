@@ -3,15 +3,16 @@ use crate::domain::lrc::{
     map_text_to_syllable_curve, parse_lrc, split_background,
 };
 use crate::domain::matching::{
-    drop_other_versions, has_missing_intro, match_track, rank_lyrics, same_timing,
+    clean_media_metadata, drop_other_versions, has_missing_intro, match_track, rank_lyrics, same_timing,
 };
 use crate::domain::{
     AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
     LyricsRecord, LyricsSource, MediaAction, MediaSessionPort, MediaSource, MediaState, RomanizerPort,
-    SettingsPort, SongLanguage, StartupPort, TrackLyrics,
+    SettingsPort, SongLanguage, StallClock, StartupPort, TrackLyrics,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 fn is_spotify(media: &MediaState) -> bool {
     media.source_app.to_ascii_lowercase().contains("spotify")
@@ -23,6 +24,8 @@ struct SongLyrics {
     options: Vec<(LyricsRecord, Vec<LyricLine>)>,
     /// Options already romanized; built only when shown.
     built: HashMap<LyricsSource, Arc<TrackLyrics>>,
+    /// False when a provider failed or missed the deadline.
+    complete: bool,
 }
 
 pub struct AppServices<
@@ -42,6 +45,9 @@ pub struct AppServices<
     bridge_cache: Mutex<Option<(Arc<BridgeTrack>, Arc<TrackLyrics>)>>,
     // ponytail: unbounded per-session HashMap cache; cap with LRU only if someone runs Spotybuds for months
     lyrics_cache: Mutex<HashMap<String, SongLyrics>>,
+    /// Keeps other players' lyrics moving when they report a frozen position.
+    stall_clock: Mutex<StallClock>,
+    started: Instant,
 }
 
 impl<
@@ -69,6 +75,8 @@ impl<
             bridge,
             bridge_cache: Mutex::new(None),
             lyrics_cache: Mutex::new(HashMap::new()),
+            stall_clock: Mutex::new(StallClock::default()),
+            started: Instant::now(),
         }
     }
 
@@ -92,9 +100,29 @@ impl<
     pub fn poll_media(&self, source: MediaSource) -> Result<Option<MediaState>, String> {
         let mut media = self.media.read_current_media(source)?;
         if let Some(media) = media.as_mut() {
-            self.follow_spotify_clock(media);
+            if is_spotify(media) {
+                self.follow_spotify_clock(media);
+            } else {
+                self.tidy_other_player(media);
+            }
         }
         Ok(media)
+    }
+
+    /// Browsers and local players: clean the reported names, and keep time moving when the
+    /// player does not report progress.
+    fn tidy_other_player(&self, media: &mut MediaState) {
+        (media.title, media.artist) = clean_media_metadata(&media.title, &media.artist);
+        let now_ms = self.started.elapsed().as_millis() as i64;
+        if let Ok(mut clock) = self.stall_clock.lock() {
+            media.position_ms = clock.position(
+                &media.track_key(),
+                media.position_ms,
+                media.duration_ms,
+                media.is_playing,
+                now_ms,
+            );
+        }
     }
 
     /// Replaces the Windows position with Spotify's own while it reports the same track.
@@ -125,14 +153,23 @@ impl<
     }
 
     /// Online lyrics for the track: from `choice` when that source has them, else the best one.
+    /// `song_start` fetches a partial cached result again; a failed refetch keeps it.
     pub fn load_track_lyrics(
         &self,
         media: &MediaState,
         choice: Option<LyricsSource>,
+        song_start: bool,
     ) -> Result<Arc<TrackLyrics>, String> {
         let key = media.track_key();
-        if let Some(cached) = self.show_cached(&key, choice) {
-            return Ok(cached);
+        let cached_complete = self
+            .lyrics_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).map(|song| song.complete));
+        if cached_complete == Some(true) || (cached_complete.is_some() && !song_start) {
+            if let Some(cached) = self.show_cached(&key, choice) {
+                return Ok(cached);
+            }
         }
 
         let duration_sec = if media.duration_ms > 0 {
@@ -141,16 +178,28 @@ impl<
             None
         };
 
-        let candidates =
-            self.lyrics
-                .fetch(&media.title, &media.artist, &media.album, duration_sec)?;
+        let fetched = self
+            .lyrics
+            .fetch_all(&media.title, &media.artist, &media.album, duration_sec);
+        let (candidates, complete) = match fetched {
+            Ok(fetched) => fetched,
+            Err(e) => return self.show_cached(&key, choice).ok_or(e),
+        };
         let candidates = drop_other_versions(&media.title, candidates);
         let song = SongLyrics {
-            options: rank_lyrics(&media.title, candidates, duration_sec),
+            options: rank_lyrics(&media.title, &media.artist, candidates, duration_sec),
             built: HashMap::new(),
+            complete,
         };
         if let Ok(mut guard) = self.lyrics_cache.lock() {
-            guard.insert(key.clone(), song);
+            // A partial refetch never replaces a result that had more sources.
+            let keep_old = !complete
+                && guard
+                    .get(&key)
+                    .is_some_and(|old| old.options.len() > song.options.len());
+            if !keep_old {
+                guard.insert(key.clone(), song);
+            }
         }
         Ok(self.show_cached(&key, choice).unwrap_or_default())
     }
@@ -532,7 +581,7 @@ mod tests {
                 album_art: None,
             };
             assert!(services.bridge_lyrics(&media, None).is_some());
-            services.load_track_lyrics(&media, None).unwrap();
+            services.load_track_lyrics(&media, None, true).unwrap();
             assert_eq!(services.bridge_lyrics(&media, None).is_some(), pushed_wins);
 
             // The user's choice wins over the comparison, both ways.
@@ -646,16 +695,86 @@ mod tests {
             album_art: None,
         };
 
-        assert!(services.load_track_lyrics(&media, None).is_err());
+        assert!(services.load_track_lyrics(&media, None, true).is_err());
         assert_eq!(services.lyrics.calls.load(Ordering::SeqCst), 1);
 
         services.lyrics.should_fail.store(false, Ordering::SeqCst);
-        let ok_res = services.load_track_lyrics(&media, None).unwrap();
+        let ok_res = services.load_track_lyrics(&media, None, true).unwrap();
         assert_eq!(ok_res.lines.len(), 1);
         assert_eq!(services.lyrics.calls.load(Ordering::SeqCst), 2);
 
-        let cached = services.load_track_lyrics(&media, None).unwrap();
+        let cached = services.load_track_lyrics(&media, None, true).unwrap();
         assert_eq!(cached.lines.len(), 1);
         assert_eq!(services.lyrics.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Answers like the composite: `complete` false when a source was missing.
+    struct PartialLyricsProvider {
+        complete: AtomicBool,
+        inner: FlakyLyricsProvider,
+    }
+
+    impl LyricsProviderPort for PartialLyricsProvider {
+        fn fetch(&self, t: &str, a: &str, al: &str, d: Option<f64>) -> Result<Vec<LyricsRecord>, String> {
+            self.inner.fetch(t, a, al, d)
+        }
+        fn fetch_all(
+            &self,
+            t: &str,
+            a: &str,
+            al: &str,
+            d: Option<f64>,
+        ) -> Result<(Vec<LyricsRecord>, bool), String> {
+            let records = self.inner.fetch(t, a, al, d)?;
+            Ok((records, self.complete.load(Ordering::SeqCst)))
+        }
+    }
+
+    #[test]
+    fn partial_result_is_fetched_again_on_next_song_start_and_kept_on_failure() {
+        let services = AppServices::new(
+            DummyMedia,
+            PartialLyricsProvider {
+                complete: AtomicBool::new(false),
+                inner: FlakyLyricsProvider {
+                    should_fail: AtomicBool::new(false),
+                    calls: AtomicUsize::new(0),
+                },
+            },
+            DummyRomanizer,
+            DummySettings,
+            DummyStartup,
+            Box::new(DummyBridge::default()),
+        );
+        let media = MediaState {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            is_playing: true,
+            position_ms: 0,
+            duration_ms: 180_000,
+            source_app: "Spotify.exe".into(),
+            album_art: None,
+        };
+        let calls = || services.lyrics.inner.calls.load(Ordering::SeqCst);
+
+        assert_eq!(services.load_track_lyrics(&media, None, true).unwrap().lines.len(), 1);
+        assert_eq!(calls(), 1);
+
+        // A source change mid-song uses the cache, partial or not.
+        assert_eq!(services.load_track_lyrics(&media, None, false).unwrap().lines.len(), 1);
+        assert_eq!(calls(), 1);
+
+        // Next start refetches; a failure keeps what was cached.
+        services.lyrics.inner.should_fail.store(true, Ordering::SeqCst);
+        assert_eq!(services.load_track_lyrics(&media, None, true).unwrap().lines.len(), 1);
+        assert_eq!(calls(), 2);
+
+        // A complete answer is cached for good.
+        services.lyrics.inner.should_fail.store(false, Ordering::SeqCst);
+        services.lyrics.complete.store(true, Ordering::SeqCst);
+        services.load_track_lyrics(&media, None, true).unwrap();
+        services.load_track_lyrics(&media, None, true).unwrap();
+        assert_eq!(calls(), 3);
     }
 }

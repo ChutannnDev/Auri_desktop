@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Also written in `spicetify/spotybuds.js`.
+/// Also written in `spicetify/auri.js`.
 const PORT: u16 = 47921;
 /// Browsers always send `Origin` and pages cannot forge it, so no website can feed lyrics in.
 const SPOTIFY_ORIGIN: &str = "https://xpui.app.spotify.com";

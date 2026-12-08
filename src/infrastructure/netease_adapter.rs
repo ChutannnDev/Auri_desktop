@@ -158,6 +158,7 @@ impl LyricsProviderPort for NeteaseLyricsAdapter {
                 Ok(val) => records.extend(parse_lyric_response(&val, rec_dur).into_iter().map(
                     |record| LyricsRecord {
                         track_name: Some(song.title.clone()),
+                        artist_name: Some(song.artists.clone()),
                         ..record
                     },
                 )),

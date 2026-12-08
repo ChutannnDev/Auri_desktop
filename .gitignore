@@ -17,6 +17,7 @@
 
 # Docs & local notes (keep README.md tracked)
 *.md
+CLAUDE.md
 !README.md
 
 # Editors & OS

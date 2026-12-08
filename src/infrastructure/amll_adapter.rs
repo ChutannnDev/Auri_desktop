@@ -3,8 +3,11 @@ use crate::domain::{LyricsProviderPort, LyricsRecord, LyricsSource};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 const INDEX_URLS: [&str; 2] = [
     "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/metadata/raw-lyrics-index.jsonl",
@@ -187,6 +190,8 @@ pub fn find_best_ttml_in_reader<R: BufRead>(
 
 pub struct AmllTtmlAdapter {
     agent: ureq::Agent,
+    /// One index download at a time: warmup and a background fetch share the temp file.
+    index_lock: Mutex<()>,
 }
 
 impl AmllTtmlAdapter {
@@ -196,11 +201,16 @@ impl AmllTtmlAdapter {
             .timeout_read(Duration::from_secs(45))
             .user_agent("Spotybuds/0.2.0 (https://github.com/spotybuds)")
             .build();
-        Self { agent }
+        Self {
+            agent,
+            index_lock: Mutex::new(()),
+        }
     }
 
     fn ensure_index_cached(&self) -> Result<PathBuf, String> {
         let path = index_cache_path().ok_or_else(|| "No APPDATA directory".to_string())?;
+        // Held across the download; a waiter then finds the fresh file below.
+        let _download = self.index_lock.lock().unwrap_or_else(|e| e.into_inner());
         let is_fresh = fs::metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok())
@@ -307,21 +317,47 @@ impl LyricsProviderPort for AmllTtmlAdapter {
     }
 }
 
-/// Asks every provider at once and returns all their candidates.
+/// How long a song waits for its providers; slower ones are ranked without.
+const FETCH_DEADLINE: Duration = Duration::from_secs(8);
+
+struct Provider {
+    port: Arc<dyn LyricsProviderPort>,
+    /// Set while a fetch runs, so a slow provider never has more than one thread.
+    busy: Arc<AtomicBool>,
+}
+
+/// Asks every provider at once and returns the candidates that arrive before the deadline.
+/// A provider past the deadline keeps running in the background (the first AMLL index
+/// download can take longer) and is skipped until it finishes.
 pub struct CompositeLyricsAdapter {
-    providers: Vec<Box<dyn LyricsProviderPort>>,
+    providers: Vec<Provider>,
+    deadline: Duration,
 }
 
 impl CompositeLyricsAdapter {
     pub fn new(providers: Vec<Box<dyn LyricsProviderPort>>) -> Self {
-        Self { providers }
+        Self::with_deadline(providers, FETCH_DEADLINE)
+    }
+
+    fn with_deadline(providers: Vec<Box<dyn LyricsProviderPort>>, deadline: Duration) -> Self {
+        let providers = providers
+            .into_iter()
+            .map(|p| Provider {
+                port: Arc::from(p),
+                busy: Arc::new(AtomicBool::new(false)),
+            })
+            .collect();
+        Self {
+            providers,
+            deadline,
+        }
     }
 }
 
 impl LyricsProviderPort for CompositeLyricsAdapter {
     fn warmup(&self) {
         for provider in &self.providers {
-            provider.warmup();
+            provider.port.warmup();
         }
     }
 
@@ -332,31 +368,70 @@ impl LyricsProviderPort for CompositeLyricsAdapter {
         album_name: &str,
         duration_sec: Option<f64>,
     ) -> Result<Vec<LyricsRecord>, String> {
-        let outcomes: Vec<Result<Vec<LyricsRecord>, String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .providers
-                .iter()
-                .map(|p| {
-                    scope.spawn(move || p.fetch(track_name, artist_name, album_name, duration_sec))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("lyrics provider panicked".into())))
-                .collect()
-        });
+        self.fetch_all(track_name, artist_name, album_name, duration_sec)
+            .map(|(records, _)| records)
+    }
 
-        let mut records = Vec::new();
-        let mut last_err = None;
-        for outcome in outcomes {
-            match outcome {
-                Ok(list) => records.extend(list),
-                Err(e) => last_err = Some(e),
+    fn fetch_all(
+        &self,
+        track_name: &str,
+        artist_name: &str,
+        album_name: &str,
+        duration_sec: Option<f64>,
+    ) -> Result<(Vec<LyricsRecord>, bool), String> {
+        let (tx, rx) = mpsc::channel();
+        let mut complete = true;
+        let mut asked = 0;
+        for (index, provider) in self.providers.iter().enumerate() {
+            if provider.busy.swap(true, Ordering::AcqRel) {
+                complete = false; // still busy with an earlier song
+                continue;
+            }
+            let port = Arc::clone(&provider.port);
+            let busy = Arc::clone(&provider.busy);
+            let tx = tx.clone();
+            let (title, artist, album) =
+                (track_name.to_owned(), artist_name.to_owned(), album_name.to_owned());
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    port.fetch(&title, &artist, &album, duration_sec)
+                }))
+                .unwrap_or_else(|_| Err("lyrics provider panicked".into()));
+                busy.store(false, Ordering::Release);
+                let _ = tx.send((index, outcome));
+            });
+            if spawned.is_ok() {
+                asked += 1;
+            } else {
+                provider.busy.store(false, Ordering::Release);
+                complete = false;
             }
         }
+        drop(tx);
+
+        let end = Instant::now() + self.deadline;
+        let mut arrived = Vec::with_capacity(asked);
+        let mut last_err = None;
+        for _ in 0..asked {
+            match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok((index, Ok(list))) => arrived.push((index, list)),
+                Ok((_, Err(e))) => {
+                    complete = false;
+                    last_err = Some(e);
+                }
+                Err(_) => {
+                    complete = false;
+                    last_err.get_or_insert_with(|| "lyrics providers timed out".into());
+                    break;
+                }
+            }
+        }
+        // Provider order, as before, whatever order they answered in.
+        arrived.sort_by_key(|(index, _)| *index);
+        let records: Vec<LyricsRecord> = arrived.into_iter().flat_map(|(_, l)| l).collect();
         match last_err {
             Some(e) if records.is_empty() => Err(e),
-            _ => Ok(records),
+            _ => Ok((records, complete)),
         }
     }
 }
@@ -385,5 +460,78 @@ mod tests {
 
         let miss = find_best_ttml_in_reader(Cursor::new(jsonl), "Unknown Song", "Nobody");
         assert_eq!(miss, None);
+    }
+
+    struct Sleepy {
+        delay: Duration,
+        tag: &'static str,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl LyricsProviderPort for Sleepy {
+        fn fetch(&self, _: &str, _: &str, _: &str, _: Option<f64>) -> Result<Vec<LyricsRecord>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Ok(vec![LyricsRecord {
+                synced_lyrics: Some(self.tag.into()),
+                ..Default::default()
+            }])
+        }
+    }
+
+    fn sleepy(ms: u64, tag: &'static str) -> (Box<dyn LyricsProviderPort>, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p = Sleepy {
+            delay: Duration::from_millis(ms),
+            tag,
+            calls: Arc::clone(&calls),
+        };
+        (Box::new(p), calls)
+    }
+
+    fn tags(records: &[LyricsRecord]) -> Vec<&str> {
+        records.iter().filter_map(|r| r.synced_lyrics.as_deref()).collect()
+    }
+
+    #[test]
+    fn composite_keeps_provider_order_when_all_answer_in_time() {
+        let (slow, _) = sleepy(80, "first");
+        let (fast, _) = sleepy(0, "second");
+        let composite = CompositeLyricsAdapter::with_deadline(vec![slow, fast], Duration::from_secs(2));
+        let (records, complete) = composite.fetch_all("t", "a", "al", None).unwrap();
+        assert_eq!(tags(&records), ["first", "second"]);
+        assert!(complete);
+    }
+
+    #[test]
+    fn composite_stops_at_deadline_and_skips_a_provider_still_running() {
+        let (slow, slow_calls) = sleepy(600, "slow");
+        let (fast, _) = sleepy(0, "fast");
+        let composite = CompositeLyricsAdapter::with_deadline(vec![slow, fast], Duration::from_millis(100));
+
+        let started = Instant::now();
+        let (records, complete) = composite.fetch_all("t", "a", "al", None).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(tags(&records), ["fast"]);
+        assert!(!complete);
+
+        // The straggler is still running: no second thread for it.
+        let (records, complete) = composite.fetch_all("t", "a", "al", None).unwrap();
+        assert_eq!(tags(&records), ["fast"]);
+        assert!(!complete);
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+
+        // Once it finishes it is asked again.
+        std::thread::sleep(Duration::from_millis(700));
+        let composite_done = composite.fetch_all("t", "a", "al", None);
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 2);
+        assert!(composite_done.is_ok());
+    }
+
+    #[test]
+    fn composite_fails_when_nothing_arrives_in_time() {
+        let (slow, _) = sleepy(300, "slow");
+        let composite = CompositeLyricsAdapter::with_deadline(vec![slow], Duration::from_millis(50));
+        assert!(composite.fetch_all("t", "a", "al", None).is_err());
     }
 }

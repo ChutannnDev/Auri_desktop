@@ -5,7 +5,8 @@ use crate::domain::{
     MediaState, PillStyle, RomajiMode, RomanizerPort, SettingsPort, StartupPort, TrackLyrics,
 };
 use crate::presentation::monitors::{
-    enable_per_monitor_dpi, get_monitor, overlaying_taskbar_top, resolve_island_origin,
+    enable_per_monitor_dpi, enumerate_monitors, get_monitor, monitor_for_point,
+    overlaying_taskbar_top, resolve_floating_origin, resolve_island_origin,
 };
 use crate::presentation::renderer::{HitRegion, IslandRenderer, RenderSnapshot, UiAction};
 use crate::presentation::settings_window::{
@@ -21,32 +22,35 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL, TME_LEAVE,
-    TRACKMOUSEEVENT,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_ALT,
+    MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongW,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_WAKE: u32 = 0x8001;
 const HOTKEY_CLICK_THROUGH: i32 = 1;
+const DRAG_THRESHOLD_PX: i32 = 4;
 
 const TIMER_FRAME: usize = 1;
 const TIMER_TOPMOST: usize = 2;
 const TIMER_HOVER_EXPAND: usize = 3;
 const TIMER_HOVER_COLLAPSE: usize = 4;
+const TIMER_TOOLTIP: usize = 5;
+const TOOLTIP_DELAY_MS: u32 = 500;
 
 struct SharedBackendState {
     media: Option<Arc<MediaState>>,
@@ -62,7 +66,30 @@ struct SharedBackendState {
     lyrics_choices: HashMap<String, LyricsSource>,
     /// Sources that have lyrics for the playing track, for Settings to cycle through.
     lyrics_sources: Vec<LyricsSource>,
+    /// Id of the newest lyrics request; only its result may change `lyrics`.
+    lyrics_request: u64,
     dirty: bool,
+}
+
+/// One job for the lyrics worker.
+struct LyricsRequest {
+    id: u64,
+    media: Arc<MediaState>,
+    choice: Option<LyricsSource>,
+    /// The track just started (or is retried), as opposed to a source change.
+    song_start: bool,
+}
+
+/// The newest queued request, so skipped tracks are never fetched. A song start that a
+/// later source change for the same track superseded still counts as one.
+fn newest_request(first: LyricsRequest, rx: &mpsc::Receiver<LyricsRequest>) -> LyricsRequest {
+    rx.try_iter().fold(first, |prev, next| {
+        let same_track = prev.media.track_key() == next.media.track_key();
+        LyricsRequest {
+            song_start: next.song_start || (same_track && prev.song_start),
+            ..next
+        }
+    })
 }
 
 impl Default for SharedBackendState {
@@ -79,6 +106,7 @@ impl Default for SharedBackendState {
             media_source: MediaSource::SpotifyOnly,
             lyrics_choices: HashMap::new(),
             lyrics_sources: Vec::new(),
+            lyrics_request: 0,
             dirty: true,
         }
     }
@@ -96,8 +124,11 @@ struct UiController {
     is_hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<UiAction>,
+    tooltip_ready: bool,
+    seeking_bar: Option<(f32, f32)>,
+    seek_preview_ms: Option<i64>,
     hits: Vec<HitRegion>,
-    start_time: Instant,
+    anim_time_sec: f32,
     timer_ms: u32,
     morph_t: f32,
     last_active_idx: Option<usize>,
@@ -105,6 +136,12 @@ struct UiController {
     last_tick_instant: Instant,
     is_visible: bool,
     taskbar_top: Option<i32>,
+    last_origin: (i32, i32),
+    last_size: (i32, i32),
+    drag_pending: bool,
+    drag_active: bool,
+    drag_start_cursor: (i32, i32),
+    drag_start_center: (i32, i32),
     dirty: bool,
 }
 
@@ -114,6 +151,17 @@ thread_local! {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn seek_ms_from_x(x: f32, left: f32, right: f32, duration_ms: i64) -> i64 {
+    if duration_ms <= 0 {
+        return 0;
+    }
+    let span = (right - left).max(1.0);
+    let t = ((x - left) / span).clamp(0.0, 1.0);
+    ((t as f64) * (duration_ms as f64))
+        .round()
+        .clamp(0.0, duration_ms as f64) as i64
 }
 
 fn enforce_topmost(hwnd: HWND) {
@@ -142,6 +190,14 @@ fn set_window_click_through(hwnd: HWND, enabled: bool) {
     }
 }
 
+fn frame_timer_ms(is_morphing: bool, is_sliding: bool, is_playing: bool) -> u32 {
+    if is_morphing || is_sliding || is_playing {
+        15
+    } else {
+        250
+    }
+}
+
 fn repaint_now(hwnd: HWND) {
     UI_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -149,7 +205,7 @@ fn repaint_now(hwnd: HWND) {
             return;
         };
 
-        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty, sources) = {
+        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty) = {
             let mut guard = ui.shared.lock().unwrap();
             let is_playing = guard.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
             let display_ms = if is_playing {
@@ -166,33 +222,51 @@ fn repaint_now(hwnd: HWND) {
                 display_ms,
                 is_playing,
                 bd,
-                guard.lyrics_sources.clone(),
             )
         };
 
         let (settings, source_changed) = {
             let mut sg = ui.settings_shared.lock().unwrap();
-            sg.current_track_key = media.as_ref().map(|m| m.track_key()).unwrap_or_default();
-            sg.current_track_title = media.as_ref().map(|m| m.title.clone()).unwrap_or_default();
-            let changed =
-                sg.current_lyrics_source != lyrics.source || sg.lyrics_sources != sources;
+            let want_title = media.as_ref().map_or("", |m| m.title.as_str());
+            if sg.current_track_title != want_title {
+                sg.current_track_title = want_title.to_string();
+                sg.current_track_key = media.as_ref().map(|m| m.track_key()).unwrap_or_default();
+            } else if media.is_none() && !sg.current_track_key.is_empty() {
+                sg.current_track_key.clear();
+            }
+            let sources_changed = backend_dirty && {
+                let guard = ui.shared.lock().unwrap();
+                if sg.lyrics_sources != guard.lyrics_sources {
+                    sg.lyrics_sources = guard.lyrics_sources.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            let changed = sg.current_lyrics_source != lyrics.source || sources_changed;
             sg.current_lyrics_source = lyrics.source;
-            sg.lyrics_sources = sources;
-            (sg.settings.clone(), changed)
+            (Arc::clone(&sg.settings), changed)
         };
         if source_changed {
             invalidate_settings_if_open();
         }
 
+        let display_ms = ui.seek_preview_ms.unwrap_or(display_ms);
         let is_idle = media.is_none();
-        let is_expanded = settings.pinned_expanded || ui.is_hovered;
-        let should_hide = settings.hide_when_idle && is_idle && !is_expanded;
+        let is_expanded = settings.pinned_expanded || ui.is_hovered || ui.seeking_bar.is_some();
+        let should_hide = settings.should_hide_when_idle() && is_idle && !is_expanded;
 
         if should_hide {
             if ui.is_visible {
                 ui.is_visible = false;
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            if ui.timer_ms != 0 {
+                ui.timer_ms = 0;
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_FRAME);
                 }
             }
             ui.dirty = false;
@@ -209,6 +283,9 @@ fn repaint_now(hwnd: HWND) {
         let now = Instant::now();
         let dt = now.duration_since(ui.last_tick_instant).as_secs_f32().clamp(0.001, 0.05);
         ui.last_tick_instant = now;
+        if is_playing {
+            ui.anim_time_sec += dt;
+        }
 
         let target_t = if is_expanded { 1.0f32 } else { 0.0f32 };
         let morph_speed = 1.0 - (-dt * 18.0).exp();
@@ -239,9 +316,9 @@ fn repaint_now(hwnd: HWND) {
             }
         }
 
-        // Adaptive timer: 15ms (~64Hz Windows tick) when animating/singing, 250ms when idle/paused
-        let is_animating = is_morphing || is_sliding || is_playing;
-        let want_timer = if is_animating { 15 } else { 250 };
+        // Adaptive timer: 15ms (~64Hz Windows tick) while playing or animating (morph, slide,
+        // waveform, bg effect, progress bar, lyric sweep); 250ms when paused or idle.
+        let want_timer = frame_timer_ms(is_morphing, is_sliding, is_playing);
         if want_timer != ui.timer_ms {
             ui.timer_ms = want_timer;
             unsafe {
@@ -266,8 +343,18 @@ fn repaint_now(hwnd: HWND) {
         // Even when idle, redraw only when dirty or gently pulsing at 4fps
         ui.dirty = false;
 
+        let is_floating = settings.island_position.is_floating();
+        let monitors = if is_floating {
+            enumerate_monitors()
+        } else {
+            Vec::new()
+        };
         let (mut mon, _) = get_monitor(settings.monitor_index);
-        if let Some(top) = ui.taskbar_top.filter(|_| at_bottom) {
+        if is_floating {
+            if let Some((cx, cy)) = settings.floating_pos {
+                mon = monitor_for_point(&monitors, &mon, cx, cy);
+            }
+        } else if let Some(top) = ui.taskbar_top.filter(|_| at_bottom) {
             mon.height = top - mon.top;
         }
         let scale = mon.dpi_scale * (settings.island_scale_pct as f32 / 100.0);
@@ -301,10 +388,11 @@ fn repaint_now(hwnd: HWND) {
         };
         let closed_r = closed_h * 0.5;
 
-        // Expanded Nusa Screenshot 1 dimensions: 580x192 body + 16px ears = 612x195
-        let exp_w = 612.0f32;
+        // Docked expanded: 580x192 body + 16px ears = 612x195.
+        // Floating expanded: 580x192 rounded card + 1.5px pad on each side = 583x195.
+        let exp_w = if is_floating { 583.0f32 } else { 612.0f32 };
         let exp_h = 195.0f32;
-        let exp_r = 26.0f32;
+        let exp_r = if is_floating { 24.0f32 } else { 26.0f32 };
 
         let cur_w = closed_w + (exp_w - closed_w) * ui.morph_t;
         let cur_h = closed_h + (exp_h - closed_h) * ui.morph_t;
@@ -312,9 +400,14 @@ fn repaint_now(hwnd: HWND) {
 
         let cur_w_px = (cur_w * scale).round() as i32;
         let cur_h_px = (cur_h * scale).round() as i32;
-        let y_gap_px = ((6.0 * (1.0 - ui.morph_t)) * mon.dpi_scale).round() as i32;
-        let (dst_x, dst_y) =
-            resolve_island_origin(&mon, settings.island_position, cur_w_px, cur_h_px, y_gap_px);
+        let (dst_x, dst_y) = if is_floating {
+            resolve_floating_origin(&monitors, &mon, settings.floating_pos, cur_w_px, cur_h_px).0
+        } else {
+            let y_gap_px = ((6.0 * (1.0 - ui.morph_t)) * mon.dpi_scale).round() as i32;
+            resolve_island_origin(&mon, settings.island_position, cur_w_px, cur_h_px, y_gap_px)
+        };
+        ui.last_origin = (dst_x, dst_y);
+        ui.last_size = (cur_w_px, cur_h_px);
 
         let snap = RenderSnapshot {
             media: media.as_deref(),
@@ -332,7 +425,9 @@ fn repaint_now(hwnd: HWND) {
             dst_y,
             lyric_slide_px: ui.lyric_slide_px,
             hovered_action: ui.hovered_action,
-            anim_time_sec: ui.start_time.elapsed().as_secs_f32(),
+            show_tooltip: ui.tooltip_ready,
+            seeking: ui.seeking_bar.is_some(),
+            anim_time_sec: ui.anim_time_sec,
         };
 
         ui.hits = ui.renderer.render_to_window(hwnd, &snap);
@@ -431,9 +526,10 @@ unsafe extern "system" fn wnd_proc(
                     };
                     let (next, saved_copy) = {
                         let mut sg = ui.settings_shared.lock().unwrap();
-                        sg.settings.click_through = !sg.settings.click_through;
-                        sg.click_through = sg.settings.click_through;
-                        (sg.click_through, sg.settings.clone())
+                        let next_ct = !sg.settings.click_through;
+                        Arc::make_mut(&mut sg.settings).click_through = next_ct;
+                        sg.click_through = next_ct;
+                        (sg.click_through, Arc::clone(&sg.settings))
                     };
                     (ui.save_settings)(&saved_copy);
                     if next {
@@ -465,14 +561,35 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_HOVER_COLLAPSE => {
                     let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
                     UI_STATE.with(|c| {
                         if let Some(ui) = c.borrow_mut().as_mut() {
                             ui.is_hovered = false;
                             ui.hovered_action = None;
+                            ui.tooltip_ready = false;
                             ui.dirty = true;
                         }
                     });
                     repaint_now(hwnd);
+                }
+                TIMER_TOOLTIP => {
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                    let mut show = false;
+                    UI_STATE.with(|c| {
+                        if let Some(ui) = c.borrow_mut().as_mut() {
+                            if ui
+                                .hovered_action
+                                .is_some_and(|a| a != UiAction::SeekBar)
+                            {
+                                ui.tooltip_ready = true;
+                                ui.dirty = true;
+                                show = true;
+                            }
+                        }
+                    });
+                    if show {
+                        repaint_now(hwnd);
+                    }
                 }
                 _ => {}
             }
@@ -485,6 +602,61 @@ unsafe extern "system" fn wnd_proc(
 
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
+                    if let Some((bar_l, bar_r)) = ui.seeking_bar {
+                        let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
+                        let dur_ms = ui
+                            .shared
+                            .lock()
+                            .unwrap()
+                            .media
+                            .as_ref()
+                            .map(|m| m.duration_ms)
+                            .unwrap_or(0);
+                        let next_ms = seek_ms_from_x(x, bar_l, bar_r, dur_ms);
+                        if ui.seek_preview_ms != Some(next_ms) {
+                            ui.seek_preview_ms = Some(next_ms);
+                            ui.dirty = true;
+                            need_repaint = true;
+                        }
+                        return;
+                    }
+                    if ui.drag_pending || ui.drag_active {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            let dx = pt.x - ui.drag_start_cursor.0;
+                            let dy = pt.y - ui.drag_start_cursor.1;
+                            if !ui.drag_active
+                                && (dx.abs() >= DRAG_THRESHOLD_PX
+                                    || dy.abs() >= DRAG_THRESHOLD_PX)
+                            {
+                                ui.drag_active = true;
+                                ui.hovered_action = None;
+                            }
+                            if ui.drag_active {
+                                let raw_cx = ui.drag_start_center.0 + dx;
+                                let raw_cy = ui.drag_start_center.1 + dy;
+                                let mut sg = ui.settings_shared.lock().unwrap();
+                                let mons = enumerate_monitors();
+                                let fallback = get_monitor(sg.settings.monitor_index).0;
+                                let m = monitor_for_point(&mons, &fallback, raw_cx, raw_cy);
+                                let half_w = ui.last_size.0 / 2;
+                                let half_h = ui.last_size.1 / 2;
+                                let cx = raw_cx.clamp(
+                                    m.left + half_w,
+                                    (m.left + m.width - half_w).max(m.left + half_w),
+                                );
+                                let cy = raw_cy.clamp(
+                                    m.top + half_h,
+                                    (m.top + m.height - half_h).max(m.top + half_h),
+                                );
+                                Arc::make_mut(&mut sg.settings).floating_pos = Some((cx, cy));
+                                ui.dirty = true;
+                                need_repaint = true;
+                            }
+                        }
+                        return;
+                    }
+
                     if !ui.tracking_mouse {
                         ui.tracking_mouse = true;
                         let mut tme = TRACKMOUSEEVENT {
@@ -510,6 +682,11 @@ unsafe extern "system" fn wnd_proc(
                         .map(|h| h.action);
                     if new_hov != ui.hovered_action {
                         ui.hovered_action = new_hov;
+                        ui.tooltip_ready = false;
+                        let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                        if new_hov.is_some_and(|a| a != UiAction::SeekBar) {
+                            let _ = SetTimer(hwnd, TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None);
+                        }
                         ui.dirty = true;
                         need_repaint = true;
                     }
@@ -526,7 +703,12 @@ unsafe extern "system" fn wnd_proc(
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
                     ui.tracking_mouse = false;
+                    if ui.drag_pending || ui.drag_active || ui.seeking_bar.is_some() {
+                        return;
+                    }
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
                     ui.hovered_action = None;
+                    ui.tooltip_ready = false;
                     let pinned = ui.settings_shared.lock().unwrap().settings.pinned_expanded;
                     if !pinned {
                         let _ = SetTimer(hwnd, TIMER_HOVER_COLLAPSE, 300, None);
@@ -547,13 +729,36 @@ unsafe extern "system" fn wnd_proc(
             )> = None;
             let mut should_close = false;
             let mut changed = false;
+            let mut begin_capture = false;
 
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
-                    let pinned = ui.settings_shared.lock().unwrap().settings.pinned_expanded;
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                    ui.tooltip_ready = false;
+                    let (pinned, is_floating) = {
+                        let sg = ui.settings_shared.lock().unwrap();
+                        (
+                            sg.settings.pinned_expanded,
+                            sg.settings.island_position.is_floating(),
+                        )
+                    };
                     let is_expanded = pinned || ui.is_hovered;
                     if !is_expanded {
                         let _ = KillTimer(hwnd, TIMER_HOVER_EXPAND);
+                        if is_floating {
+                            let mut pt = POINT::default();
+                            if GetCursorPos(&mut pt).is_ok() {
+                                ui.drag_pending = true;
+                                ui.drag_active = false;
+                                ui.drag_start_cursor = (pt.x, pt.y);
+                                ui.drag_start_center = (
+                                    ui.last_origin.0 + ui.last_size.0 / 2,
+                                    ui.last_origin.1 + ui.last_size.1 / 2,
+                                );
+                                begin_capture = true;
+                                return;
+                            }
+                        }
                         ui.is_hovered = true;
                         ui.dirty = true;
                         changed = true;
@@ -571,11 +776,30 @@ unsafe extern "system" fn wnd_proc(
                             UiAction::Next => {
                                 let _ = ui.control_tx.send(MediaAction::Next);
                             }
+                            UiAction::SeekBar => {
+                                let dur_ms = ui
+                                    .shared
+                                    .lock()
+                                    .unwrap()
+                                    .media
+                                    .as_ref()
+                                    .map(|m| m.duration_ms)
+                                    .unwrap_or(0);
+                                if dur_ms > 0 {
+                                    ui.seeking_bar = Some((hit.left, hit.right));
+                                    ui.seek_preview_ms =
+                                        Some(seek_ms_from_x(x, hit.left, hit.right, dur_ms));
+                                    ui.dirty = true;
+                                    changed = true;
+                                    begin_capture = true;
+                                }
+                            }
                             UiAction::CycleRomaji => {
                                 let snapshot = {
                                     let mut sg = ui.settings_shared.lock().unwrap();
-                                    sg.settings.romaji_mode = sg.settings.romaji_mode.cycle();
-                                    sg.settings.clone()
+                                    let next_mode = sg.settings.romaji_mode.cycle();
+                                    Arc::make_mut(&mut sg.settings).romaji_mode = next_mode;
+                                    Arc::clone(&sg.settings)
                                 };
                                 (ui.save_settings)(&snapshot);
                                 invalidate_settings_if_open();
@@ -585,8 +809,9 @@ unsafe extern "system" fn wnd_proc(
                             UiAction::TogglePin => {
                                 let snapshot = {
                                     let mut sg = ui.settings_shared.lock().unwrap();
-                                    sg.settings.pinned_expanded = !sg.settings.pinned_expanded;
-                                    sg.settings.clone()
+                                    let next_pin = !sg.settings.pinned_expanded;
+                                    Arc::make_mut(&mut sg.settings).pinned_expanded = next_pin;
+                                    Arc::clone(&sg.settings)
                                 };
                                 (ui.save_settings)(&snapshot);
                                 ui.dirty = true;
@@ -606,9 +831,26 @@ unsafe extern "system" fn wnd_proc(
                                 should_close = true;
                             }
                         }
+                    } else if is_floating {
+                        let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            ui.drag_pending = true;
+                            ui.drag_active = false;
+                            ui.drag_start_cursor = (pt.x, pt.y);
+                            ui.drag_start_center = (
+                                ui.last_origin.0 + ui.last_size.0 / 2,
+                                ui.last_origin.1 + ui.last_size.1 / 2,
+                            );
+                            begin_capture = true;
+                        }
                     }
                 }
             });
+
+            if begin_capture {
+                SetCapture(hwnd);
+            }
 
             if let Some((island_hwnd, shared_st, _)) = open_settings_args {
                 let cbs = SETTINGS_CALLBACKS_FACTORY.with(|f| {
@@ -622,6 +864,85 @@ unsafe extern "system" fn wnd_proc(
             if should_close {
                 let _ = DestroyWindow(hwnd);
             } else if changed {
+                repaint_now(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (had_capture, need_repaint) = UI_STATE.with(|c| {
+                let mut borrow = c.borrow_mut();
+                let Some(ui) = borrow.as_mut() else {
+                    return (false, false);
+                };
+                if ui.seeking_bar.take().is_some() {
+                    if let Some(ms) = ui.seek_preview_ms.take() {
+                        {
+                            let mut guard = ui.shared.lock().unwrap();
+                            guard.anchor_ms = ms;
+                            guard.anchor_instant = Instant::now();
+                            guard.dirty = true;
+                        }
+                        let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                    }
+                    ui.dirty = true;
+                    return (true, true);
+                }
+                if !ui.drag_pending && !ui.drag_active {
+                    return (false, false);
+                }
+                let was_active = ui.drag_active;
+                ui.drag_pending = false;
+                ui.drag_active = false;
+
+                if was_active {
+                    let snapshot = Arc::clone(&ui.settings_shared.lock().unwrap().settings);
+                    (ui.save_settings)(&snapshot);
+                    (true, false)
+                } else {
+                    let pinned = ui.settings_shared.lock().unwrap().settings.pinned_expanded;
+                    if !pinned && !ui.is_hovered {
+                        ui.is_hovered = true;
+                        ui.dirty = true;
+                        (true, true)
+                    } else {
+                        (true, false)
+                    }
+                }
+            });
+            if had_capture {
+                let _ = ReleaseCapture();
+            }
+            if need_repaint {
+                repaint_now(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let mut need_repaint = false;
+            UI_STATE.with(|c| {
+                if let Some(ui) = c.borrow_mut().as_mut() {
+                    if ui.seeking_bar.take().is_some() {
+                        if let Some(ms) = ui.seek_preview_ms.take() {
+                            {
+                                let mut guard = ui.shared.lock().unwrap();
+                                guard.anchor_ms = ms;
+                                guard.anchor_instant = Instant::now();
+                                guard.dirty = true;
+                            }
+                            let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                        }
+                        ui.dirty = true;
+                        need_repaint = true;
+                    }
+                    if ui.drag_active {
+                        let snapshot = Arc::clone(&ui.settings_shared.lock().unwrap().settings);
+                        (ui.save_settings)(&snapshot);
+                    }
+                    ui.drag_pending = false;
+                    ui.drag_active = false;
+                }
+            });
+            if need_repaint {
                 repaint_now(hwnd);
             }
             LRESULT(0)
@@ -659,7 +980,7 @@ where
         ..Default::default()
     }));
     let settings_shared = Arc::new(Mutex::new(SettingsSharedState {
-        settings: initial_settings.clone(),
+        settings: Arc::new(initial_settings.clone()),
         click_through: initial_settings.click_through,
         current_track_key: String::new(),
         current_track_title: String::new(),
@@ -667,7 +988,7 @@ where
         lyrics_sources: Vec::new(),
     }));
 
-    let (lyrics_tx, lyrics_rx) = mpsc::channel::<(Arc<MediaState>, Option<LyricsSource>)>();
+    let (lyrics_tx, lyrics_rx) = mpsc::channel::<LyricsRequest>();
     let (control_tx, control_rx) = mpsc::channel::<MediaAction>();
 
     unsafe {
@@ -811,11 +1132,23 @@ where
                                         guard.dirty = true;
                                         wake = true;
                                         last_choice = choice;
-                                        let _ = lyrics_tx.send((Arc::clone(&m_arc), choice));
+                                        guard.lyrics_request += 1;
+                                        let _ = lyrics_tx.send(LyricsRequest {
+                                            id: guard.lyrics_request,
+                                            media: Arc::clone(&m_arc),
+                                            choice,
+                                            song_start: true,
+                                        });
                                     } else if last_choice != choice {
                                         // Already fetched: swap without a loading state.
                                         last_choice = choice;
-                                        let _ = lyrics_tx.send((Arc::clone(&m_arc), choice));
+                                        guard.lyrics_request += 1;
+                                        let _ = lyrics_tx.send(LyricsRequest {
+                                            id: guard.lyrics_request,
+                                            media: Arc::clone(&m_arc),
+                                            choice,
+                                            song_start: false,
+                                        });
                                     } else if was_none || playing_changed {
                                         wake = true;
                                     }
@@ -842,7 +1175,18 @@ where
                         }
                     }
 
-                    std::thread::sleep(Duration::from_millis(400));
+                    let poll_ms = if st.lock().unwrap().media.is_none() {
+                        1200
+                    } else {
+                        400
+                    };
+                    if let Ok(first) = control_rx.recv_timeout(Duration::from_millis(poll_ms)) {
+                        let source = st.lock().unwrap().media_source;
+                        let _ = svc.control_media(first, source);
+                        while let Ok(action) = control_rx.try_recv() {
+                            let _ = svc.control_media(action, source);
+                        }
+                    }
                 }
             });
         }
@@ -854,13 +1198,14 @@ where
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
                 svc.warmup_romanizer();
-                while let Ok((media, choice)) = lyrics_rx.recv() {
-                    let req_key = media.track_key();
-                    let outcome = svc.load_track_lyrics(&media, choice);
+                while let Ok(first) = lyrics_rx.recv() {
+                    let req = newest_request(first, &lyrics_rx);
+                    let req_key = req.media.track_key();
+                    let outcome = svc.load_track_lyrics(&req.media, req.choice, req.song_start);
                     let mut updated = false;
                     {
                         let mut guard = st.lock().unwrap();
-                        if guard.track_key == req_key {
+                        if guard.lyrics_request == req.id && guard.track_key == req_key {
                             guard.loading_lyrics = false;
                             guard.dirty = true;
                             updated = true;
@@ -922,8 +1267,11 @@ where
                 is_hovered: false,
                 tracking_mouse: false,
                 hovered_action: None,
+                tooltip_ready: false,
+                seeking_bar: None,
+                seek_preview_ms: None,
                 hits: Vec::new(),
-                start_time: Instant::now(),
+                anim_time_sec: 0.0,
                 timer_ms: 250,
                 morph_t: if initial_settings.pinned_expanded {
                     1.0
@@ -933,21 +1281,35 @@ where
                 last_active_idx: None,
                 lyric_slide_px: 0.0,
                 last_tick_instant: Instant::now(),
-                is_visible: !initial_settings.hide_when_idle,
+                is_visible: !initial_settings.should_hide_when_idle()
+                    || initial_settings.pinned_expanded,
                 taskbar_top: None,
+                last_origin: (0, 6),
+                last_size: (112, 34),
+                drag_pending: false,
+                drag_active: false,
+                drag_start_cursor: (0, 0),
+                drag_start_center: (0, 0),
                 dirty: true,
             });
         });
 
         set_window_click_through(hwnd, initial_settings.click_through);
 
-        if !initial_settings.hide_when_idle || initial_settings.pinned_expanded {
+        let show_initially =
+            !initial_settings.should_hide_when_idle() || initial_settings.pinned_expanded;
+        if show_initially {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             enforce_topmost(hwnd);
             repaint_now(hwnd);
+            let _ = SetTimer(hwnd, TIMER_FRAME, 250, None);
+        } else {
+            UI_STATE.with(|c| {
+                if let Some(ui) = c.borrow_mut().as_mut() {
+                    ui.timer_ms = 0;
+                }
+            });
         }
-
-        let _ = SetTimer(hwnd, TIMER_FRAME, 250, None);
         let _ = SetTimer(hwnd, TIMER_TOPMOST, 1000, None);
 
         let mut msg = MSG::default();
@@ -965,4 +1327,61 @@ where
     }
 
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: u64, title: &str, song_start: bool) -> LyricsRequest {
+        LyricsRequest {
+            id,
+            media: Arc::new(MediaState {
+                title: title.into(),
+                artist: "Artist".into(),
+                album: String::new(),
+                is_playing: true,
+                position_ms: 0,
+                duration_ms: 0,
+                source_app: "Spotify.exe".into(),
+                album_art: None,
+            }),
+            choice: None,
+            song_start,
+        }
+    }
+
+    #[test]
+    fn worker_handles_only_the_newest_request() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(request(2, "B", true)).unwrap();
+        tx.send(request(3, "C", true)).unwrap();
+        let req = newest_request(request(1, "A", true), &rx);
+        assert_eq!((req.id, req.media.title.as_str()), (3, "C"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn source_change_keeps_choice_and_song_start_of_same_track() {
+        let (tx, rx) = mpsc::channel();
+        let mut change = request(2, "A", false);
+        change.choice = Some(LyricsSource::Lrclib);
+        tx.send(change).unwrap();
+        let req = newest_request(request(1, "A", true), &rx);
+        assert_eq!(req.choice, Some(LyricsSource::Lrclib));
+        assert!(req.song_start);
+
+        // A different track's start does not leak into the next track's source change.
+        tx.send(request(4, "B", false)).unwrap();
+        assert!(!newest_request(request(3, "A", true), &rx).song_start);
+    }
+
+    #[test]
+    fn keeps_fast_frame_timer_while_playing_even_without_lyrics() {
+        assert_eq!(frame_timer_ms(false, false, true), 15);
+        assert_eq!(frame_timer_ms(true, false, false), 15);
+        assert_eq!(frame_timer_ms(false, true, false), 15);
+        assert_eq!(frame_timer_ms(false, false, false), 250);
+    }
 }
