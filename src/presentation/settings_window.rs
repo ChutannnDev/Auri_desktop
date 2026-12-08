@@ -1,8 +1,8 @@
 use crate::domain::{
     AccentMode, AppSettings, BgEffect, ExpandTrigger, HorizontalAlign, KaraokeEffect,
-    LyricsSource, MediaSource, PillStyle, PlayerLayout, RomajiMode, ACCENT_PRESETS, FONT_MAX_PX,
-    FONT_MIN_PX, OFFSET_STEP_MS, OPACITY_MAX_PCT, OPACITY_MIN_PCT, OPACITY_STEP_PCT, SCALE_MAX_PCT,
-    SCALE_MIN_PCT, SCALE_STEP_PCT,
+    LyricsSource, MediaSource, PillStyle, PlayerLayout, RomajiMode, StartupMode, ACCENT_PRESETS,
+    FONT_MAX_PX, FONT_MIN_PX, OFFSET_STEP_MS, OPACITY_MAX_PCT, OPACITY_MIN_PCT, OPACITY_STEP_PCT,
+    SCALE_MAX_PCT, SCALE_MIN_PCT, SCALE_STEP_PCT,
 };
 use crate::presentation::monitors::get_monitor;
 use crate::presentation::renderer::{make_text_format, rgba};
@@ -72,6 +72,7 @@ impl SettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropdownId {
+    StartupMode,
     ExpandTrigger,
     Position,
     BgEffect,
@@ -123,7 +124,7 @@ enum SettingsAction {
     QuitApp,
     SelectTab(SettingsTab),
     ToggleDropdown(DropdownId),
-    ToggleStartup,
+    SetStartupMode(StartupMode),
     SetExpandTrigger(ExpandTrigger),
     ToggleHideIdle,
     ToggleClickThrough,
@@ -959,18 +960,18 @@ impl SettingsWinController {
 
             match self.tab {
                 SettingsTab::Behavior => {
-                    self.draw_row_label(cl, y, cr - 90.0 * s, "Start with Windows");
-                    self.draw_pill_btn(
+                    self.draw_row_label(cl, y, cr - 160.0 * s, "Startup");
+                    self.draw_dropdown_btn(
                         D2D_RECT_F {
-                            left: cr - 72.0 * s,
+                            left: cr - 154.0 * s,
                             top: y + 4.0 * s,
                             right: cr,
                             bottom: y + 30.0 * s,
                         },
-                        if settings.start_with_windows { "On" } else { "Off" },
-                        SettingsAction::ToggleStartup,
-                        settings.start_with_windows,
+                        settings.startup_mode.label(),
+                        DropdownId::StartupMode,
                         accent,
+                        &mut open_anchor,
                     );
                     y += row_h;
 
@@ -1363,6 +1364,20 @@ impl SettingsWinController {
             // Draw open dropdown menu on top of all rows
             if let Some((dd, anchor)) = open_anchor {
                 let items: Vec<(String, SettingsAction, bool)> = match dd {
+                    DropdownId::StartupMode => [
+                        StartupMode::Off,
+                        StartupMode::AtLogin,
+                        StartupMode::WhenMediaPlays,
+                    ]
+                    .into_iter()
+                    .map(|v| {
+                        (
+                            v.label().to_string(),
+                            SettingsAction::SetStartupMode(v),
+                            settings.startup_mode == v,
+                        )
+                    })
+                    .collect(),
                     DropdownId::ExpandTrigger => [ExpandTrigger::Hover, ExpandTrigger::Click]
                         .into_iter()
                         .map(|v| {
@@ -2051,15 +2066,20 @@ unsafe extern "system" fn settings_wnd_proc(
                         let track_key = g.current_track_key.clone();
                         let s = Arc::make_mut(&mut g.settings);
                         match act {
-                            SettingsAction::ToggleStartup => {
-                                s.start_with_windows = !s.start_with_windows;
-                                startup_change = Some(s.start_with_windows);
+                            SettingsAction::SetStartupMode(mode) => {
+                                s.set_startup_mode(mode);
+                                startup_change = Some(mode.runs_at_login());
                             }
                             SettingsAction::SetExpandTrigger(v) => {
                                 s.expand_trigger = v;
                             }
                             SettingsAction::ToggleHideIdle => {
                                 s.hide_when_idle = !s.hide_when_idle;
+                                if !s.hide_when_idle
+                                    && s.startup_mode == StartupMode::WhenMediaPlays
+                                {
+                                    s.startup_mode = StartupMode::AtLogin;
+                                }
                             }
                             SettingsAction::PrevMonitor => {
                                 let (_, count) = get_monitor(0);

@@ -254,13 +254,19 @@ fn repaint_now(hwnd: HWND) {
         let display_ms = ui.seek_preview_ms.unwrap_or(display_ms);
         let is_idle = media.is_none();
         let is_expanded = settings.pinned_expanded || ui.is_hovered || ui.seeking_bar.is_some();
-        let should_hide = settings.hide_when_idle && is_idle && !is_expanded;
+        let should_hide = settings.should_hide_when_idle() && is_idle && !is_expanded;
 
         if should_hide {
             if ui.is_visible {
                 ui.is_visible = false;
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            if ui.timer_ms != 0 {
+                ui.timer_ms = 0;
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_FRAME);
                 }
             }
             ui.dirty = false;
@@ -1169,7 +1175,18 @@ where
                         }
                     }
 
-                    std::thread::sleep(Duration::from_millis(400));
+                    let poll_ms = if st.lock().unwrap().media.is_none() {
+                        1200
+                    } else {
+                        400
+                    };
+                    if let Ok(first) = control_rx.recv_timeout(Duration::from_millis(poll_ms)) {
+                        let source = st.lock().unwrap().media_source;
+                        let _ = svc.control_media(first, source);
+                        while let Ok(action) = control_rx.try_recv() {
+                            let _ = svc.control_media(action, source);
+                        }
+                    }
                 }
             });
         }
@@ -1264,7 +1281,8 @@ where
                 last_active_idx: None,
                 lyric_slide_px: 0.0,
                 last_tick_instant: Instant::now(),
-                is_visible: !initial_settings.hide_when_idle,
+                is_visible: !initial_settings.should_hide_when_idle()
+                    || initial_settings.pinned_expanded,
                 taskbar_top: None,
                 last_origin: (0, 6),
                 last_size: (112, 34),
@@ -1278,13 +1296,20 @@ where
 
         set_window_click_through(hwnd, initial_settings.click_through);
 
-        if !initial_settings.hide_when_idle || initial_settings.pinned_expanded {
+        let show_initially =
+            !initial_settings.should_hide_when_idle() || initial_settings.pinned_expanded;
+        if show_initially {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             enforce_topmost(hwnd);
             repaint_now(hwnd);
+            let _ = SetTimer(hwnd, TIMER_FRAME, 250, None);
+        } else {
+            UI_STATE.with(|c| {
+                if let Some(ui) = c.borrow_mut().as_mut() {
+                    ui.timer_ms = 0;
+                }
+            });
         }
-
-        let _ = SetTimer(hwnd, TIMER_FRAME, 250, None);
         let _ = SetTimer(hwnd, TIMER_TOPMOST, 1000, None);
 
         let mut msg = MSG::default();

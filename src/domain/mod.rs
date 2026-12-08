@@ -68,6 +68,32 @@ impl RomajiMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StartupMode {
+    #[default]
+    Off,
+    AtLogin,
+    WhenMediaPlays,
+}
+
+impl StartupMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AtLogin => "At login",
+            Self::WhenMediaPlays => "When media plays",
+        }
+    }
+
+    pub fn runs_at_login(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn hides_when_idle(self) -> bool {
+        matches!(self, Self::WhenMediaPlays)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ExpandTrigger {
     Hover,
     #[default]
@@ -404,6 +430,8 @@ where
 pub struct AppSettings {
     pub start_with_windows: bool,
     #[serde(deserialize_with = "ok_or_default")]
+    pub startup_mode: StartupMode,
+    #[serde(deserialize_with = "ok_or_default")]
     pub expand_trigger: ExpandTrigger,
     pub hide_when_idle: bool,
     pub click_through: bool,
@@ -442,6 +470,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             start_with_windows: false,
+            startup_mode: StartupMode::Off,
             expand_trigger: ExpandTrigger::Click,
             hide_when_idle: false,
             click_through: false,
@@ -468,6 +497,13 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn clamped(mut self) -> Self {
+        if self.startup_mode == StartupMode::Off && self.start_with_windows {
+            self.startup_mode = StartupMode::AtLogin;
+        }
+        self.start_with_windows = self.startup_mode.runs_at_login();
+        if self.startup_mode.hides_when_idle() {
+            self.hide_when_idle = true;
+        }
         self.island_scale_pct = self.island_scale_pct.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
         self.opacity_pct = self.opacity_pct.clamp(OPACITY_MIN_PCT, OPACITY_MAX_PCT);
         self.lyrics_font_px = self.lyrics_font_px.clamp(FONT_MIN_PX, FONT_MAX_PX);
@@ -476,6 +512,18 @@ impl AppSettings {
             *val = (*val).clamp(SONG_OFFSET_MIN_MS, SONG_OFFSET_MAX_MS);
         }
         self
+    }
+
+    pub fn set_startup_mode(&mut self, mode: StartupMode) {
+        self.startup_mode = mode;
+        self.start_with_windows = mode.runs_at_login();
+        if mode.hides_when_idle() {
+            self.hide_when_idle = true;
+        }
+    }
+
+    pub fn should_hide_when_idle(&self) -> bool {
+        self.hide_when_idle || self.startup_mode.hides_when_idle()
     }
 
     #[cfg(test)]
@@ -796,5 +844,28 @@ mod tests {
         assert_eq!(loaded.opacity_pct, 84);
         assert_eq!(loaded.lyrics_font_px, 19);
         assert!(loaded.click_through);
+    }
+
+    #[test]
+    fn startup_mode_migrates_legacy_flag_and_enables_idle_hide() {
+        let legacy = AppSettings::from_json_str(r#"{"start_with_windows":true}"#);
+        assert_eq!(legacy.startup_mode, StartupMode::AtLogin);
+        assert!(legacy.start_with_windows);
+        assert!(!legacy.should_hide_when_idle());
+
+        let mut s = AppSettings::default();
+        s.set_startup_mode(StartupMode::WhenMediaPlays);
+        assert!(s.start_with_windows);
+        assert!(s.hide_when_idle);
+        assert!(s.should_hide_when_idle());
+
+        let saved = serde_json::to_string(&s).unwrap();
+        let reloaded = AppSettings::from_json_str(&saved);
+        assert_eq!(reloaded.startup_mode, StartupMode::WhenMediaPlays);
+        assert!(reloaded.should_hide_when_idle());
+
+        s.set_startup_mode(StartupMode::Off);
+        assert!(!s.start_with_windows);
+        assert_eq!(s.startup_mode, StartupMode::Off);
     }
 }
