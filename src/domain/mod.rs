@@ -87,10 +87,6 @@ impl StartupMode {
     pub fn runs_at_login(self) -> bool {
         !matches!(self, Self::Off)
     }
-
-    pub fn launches_in_standby(self) -> bool {
-        matches!(self, Self::WhenMediaPlays)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -850,12 +846,10 @@ mod tests {
         assert_eq!(legacy.startup_mode, StartupMode::AtLogin);
         assert!(legacy.start_with_windows);
         assert!(!legacy.should_hide_when_idle());
-        assert!(!legacy.startup_mode.launches_in_standby());
 
         let mut s = AppSettings::default();
         s.set_startup_mode(StartupMode::WhenMediaPlays);
         assert!(s.start_with_windows);
-        assert!(s.startup_mode.launches_in_standby());
         assert!(!s.hide_when_idle);
         assert!(!s.should_hide_when_idle());
 
