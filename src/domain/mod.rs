@@ -69,8 +69,8 @@ impl RomajiMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ExpandTrigger {
-    #[default]
     Hover,
+    #[default]
     Click,
 }
 
@@ -92,6 +92,7 @@ pub enum HorizontalAlign {
     BottomLeft,
     BottomCenter,
     BottomRight,
+    Floating,
 }
 
 impl HorizontalAlign {
@@ -99,14 +100,19 @@ impl HorizontalAlign {
         matches!(self, Self::BottomLeft | Self::BottomCenter | Self::BottomRight)
     }
 
+    pub fn is_floating(self) -> bool {
+        matches!(self, Self::Floating)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Left => "Left",
-            Self::Center => "Center",
-            Self::Right => "Right",
+            Self::Left => "Top Left",
+            Self::Center => "Top Center",
+            Self::Right => "Top Right",
             Self::BottomLeft => "Bottom Left",
             Self::BottomCenter => "Bottom Center",
             Self::BottomRight => "Bottom Right",
+            Self::Floating => "Floating",
         }
     }
 }
@@ -129,7 +135,6 @@ pub enum AccentMode {
 pub enum BgEffect {
     #[default]
     Animated,
-    AlbumMesh,
     Ambient,
     Solid,
 }
@@ -137,8 +142,7 @@ pub enum BgEffect {
 impl BgEffect {
     pub fn cycle(self) -> Self {
         match self {
-            Self::Animated => Self::AlbumMesh,
-            Self::AlbumMesh => Self::Ambient,
+            Self::Animated => Self::Ambient,
             Self::Ambient => Self::Solid,
             Self::Solid => Self::Animated,
         }
@@ -147,7 +151,6 @@ impl BgEffect {
     pub fn label(self) -> &'static str {
         match self {
             Self::Animated => "Animated",
-            Self::AlbumMesh => "Album Match",
             Self::Ambient => "Ambient",
             Self::Solid => "Solid",
         }
@@ -234,6 +237,7 @@ pub enum MediaAction {
     Toggle,
     Next,
     Prev,
+    Seek(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -303,6 +307,9 @@ pub struct LyricsRecord {
     /// The title the lyrics were made for, when the source says.
     #[serde(default)]
     pub track_name: Option<String>,
+    /// Who the source credits the song to, when it says.
+    #[serde(default)]
+    pub artist_name: Option<String>,
     pub duration: Option<f64>,
     #[serde(default)]
     pub instrumental: bool,
@@ -404,6 +411,9 @@ pub struct AppSettings {
     pub monitor_index: usize,
     #[serde(deserialize_with = "ok_or_default")]
     pub island_position: HorizontalAlign,
+    /// Saved center `(x, y)` in screen pixels when `island_position` is `Floating`.
+    #[serde(default)]
+    pub floating_pos: Option<(i32, i32)>,
     pub island_scale_pct: u32,
     pub opacity_pct: u32,
     #[serde(deserialize_with = "ok_or_default")]
@@ -432,21 +442,22 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             start_with_windows: false,
-            expand_trigger: ExpandTrigger::Hover,
+            expand_trigger: ExpandTrigger::Click,
             hide_when_idle: false,
             click_through: false,
             pinned_expanded: false,
             monitor_index: 0,
             island_position: HorizontalAlign::Center,
+            floating_pos: None,
             island_scale_pct: 100,
-            opacity_pct: 96,
+            opacity_pct: 100,
             accent_mode: AccentMode::AlbumArt,
             bg_effect: BgEffect::Animated,
             player_layout: PlayerLayout::SideBySide,
             pill_style: PillStyle::Lyrics,
             romaji_mode: RomajiMode::Both,
             karaoke_effect: KaraokeEffect::Glow,
-            lyrics_font_px: 16,
+            lyrics_font_px: 18,
             offset_ms: 0,
             song_offsets: HashMap::new(),
             lyrics_choices: HashMap::new(),
@@ -467,11 +478,17 @@ impl AppSettings {
         self
     }
 
+    #[cfg(test)]
     pub fn from_json_str(raw: &str) -> Self {
+        Self::try_from_json_str(raw).unwrap_or_default()
+    }
+
+    /// `None` when the text is not valid settings JSON.
+    pub fn try_from_json_str(raw: &str) -> Option<Self> {
         // Notepad and PowerShell may save a BOM, which would otherwise reset every setting.
         serde_json::from_str::<Self>(raw.trim_start_matches('\u{feff}'))
-            .unwrap_or_default()
-            .clamped()
+            .ok()
+            .map(Self::clamped)
     }
 
     pub fn adjust_offset(&mut self, delta_ms: i64) {
@@ -525,6 +542,34 @@ impl AppSettings {
     }
 }
 
+/// After the reported position stays the same this long during playback, the player is
+/// treated as not reporting progress.
+const STALL_MS: i64 = 1500;
+
+/// Keeps lyrics moving for players that report a frozen position (or none) while playing.
+#[derive(Debug, Default)]
+pub struct StallClock {
+    /// Track, last reported position, and when that position was first seen.
+    last: Option<(String, i64, i64)>,
+}
+
+impl StallClock {
+    /// The position to show, given the player's `reported_ms` at wall-clock `now_ms`.
+    pub fn position(&mut self, track: &str, reported_ms: i64, duration_ms: i64, playing: bool, now_ms: i64) -> i64 {
+        let fresh = !matches!(&self.last, Some((t, p, _)) if t == track && *p == reported_ms);
+        if fresh || !playing {
+            self.last = Some((track.to_string(), reported_ms, now_ms));
+            return reported_ms;
+        }
+        let since = self.last.as_ref().map_or(0, |l| now_ms - l.2);
+        if since < STALL_MS {
+            return reported_ms;
+        }
+        let pos = reported_ms + since;
+        if duration_ms > 0 { pos.min(duration_ms) } else { pos }
+    }
+}
+
 pub fn interpolate_position_ms(
     base_pos_ms: i64,
     duration_ms: i64,
@@ -570,6 +615,19 @@ pub trait LyricsProviderPort: Send + Sync + 'static {
         album_name: &str,
         duration_sec: Option<f64>,
     ) -> Result<Vec<LyricsRecord>, String>;
+
+    /// Like `fetch`, plus whether every source answered. A partial result is shown but
+    /// fetched again the next time the song starts.
+    fn fetch_all(
+        &self,
+        track_name: &str,
+        artist_name: &str,
+        album_name: &str,
+        duration_sec: Option<f64>,
+    ) -> Result<(Vec<LyricsRecord>, bool), String> {
+        self.fetch(track_name, artist_name, album_name, duration_sec)
+            .map(|records| (records, true))
+    }
 }
 
 /// Lyrics pushed by Spotify itself for the track it is playing.
@@ -631,6 +689,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stall_clock_advances_a_frozen_position() {
+        let mut c = StallClock::default();
+        assert_eq!(c.position("t", 5000, 0, true, 0), 5000);
+        assert_eq!(c.position("t", 5000, 0, true, 1000), 5000);
+        assert_eq!(c.position("t", 5000, 0, true, 4000), 9000);
+        // A real update (seek) resyncs; pausing holds; a new track restarts.
+        assert_eq!(c.position("t", 20000, 0, true, 4500), 20000);
+        assert_eq!(c.position("t", 20000, 0, false, 9000), 20000);
+        assert_eq!(c.position("u", 0, 3000, true, 9000), 0);
+        assert_eq!(c.position("u", 0, 3000, true, 20000), 3000);
+    }
+
+    #[test]
     fn interpolates_and_clamps_playback_position() {
         let updated = 1_000_000_000i64;
         let now = updated + 25_000_000; // +2500ms
@@ -655,9 +726,14 @@ mod tests {
         assert_eq!(loaded.romaji_mode, RomajiMode::Romaji);
         assert_eq!(loaded.offset_ms, 400);
         assert!(!loaded.pinned_expanded);
+        assert_eq!(loaded.expand_trigger, ExpandTrigger::Click);
+        assert_eq!(loaded.island_position, HorizontalAlign::Center);
+        assert_eq!(loaded.island_position.label(), "Top Center");
+        assert_eq!(HorizontalAlign::Left.label(), "Top Left");
+        assert_eq!(HorizontalAlign::Right.label(), "Top Right");
         assert_eq!(loaded.island_scale_pct, 100);
-        assert_eq!(loaded.opacity_pct, 96);
-        assert_eq!(loaded.lyrics_font_px, 16);
+        assert_eq!(loaded.opacity_pct, 100);
+        assert_eq!(loaded.lyrics_font_px, 18);
         assert_eq!(loaded.media_source, MediaSource::SpotifyOnly);
 
         let with_unknown = r#"{"romaji_mode":"Original","offset_ms":-600,"unknown_old_key":123}"#;

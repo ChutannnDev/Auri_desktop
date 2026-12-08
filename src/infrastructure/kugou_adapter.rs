@@ -1,5 +1,7 @@
-use crate::domain::matching::{match_track, same_version, search_query_parts, MatchRank};
-use crate::domain::{LyricsProviderPort, LyricsRecord, LyricsSource};
+use crate::domain::matching::{
+    match_track, same_version, search_query_parts, sung_language, MatchRank,
+};
+use crate::domain::{LyricsProviderPort, LyricsRecord, LyricsSource, SongLanguage};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -152,6 +154,84 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn title_case(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => {
+                    first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Kugou's `"Artist - Title"` search is case-sensitive (`"Iconic Heart"` misses `"ICONIC HEART"`,
+/// `"LOOKS CAN KILL"` misses `"Looks Can Kill"`), so fall back through standard casings on a miss.
+fn search_keywords(artist: &str, title: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    let mut push = |a: &str, t: &str| {
+        let q = format!("{a} - {t}");
+        if !out.contains(&q) {
+            out.push(q);
+        }
+    };
+    push(artist, title);
+    let up_title = title.to_uppercase();
+    let tc_title = title_case(title);
+    let up_artist = artist.to_uppercase();
+    push(artist, &up_title);
+    push(artist, &tc_title);
+    push(&up_artist, &up_title);
+    push(&up_artist, &tc_title);
+    out
+}
+
+fn select_kugou_records(
+    track_name: &str,
+    ranked: Vec<(MatchRank, Candidate)>,
+    mut download: impl FnMut(&Candidate) -> Result<Option<String>, String>,
+) -> Result<Vec<LyricsRecord>, String> {
+    let mut records = Vec::new();
+    let mut seen_langs = Vec::new();
+
+    for (_, c) in ranked.into_iter().take(6) {
+        let Some(krc) = download(&c)? else {
+            continue;
+        };
+        // The search can list another release's file under the plain title.
+        let name = krc_title(&krc).unwrap_or(&c.title).to_string();
+        if !same_version(track_name, &name) {
+            continue;
+        }
+        let rec = LyricsRecord {
+            track_name: Some(name),
+            artist_name: Some(c.artists.clone()),
+            duration: (c.duration_sec > 0.0).then_some(c.duration_sec),
+            word_romaji: parse_krc_romaji(&krc),
+            word_lyrics: Some(krc),
+            source: LyricsSource::Kugou,
+            ..Default::default()
+        };
+        let lang = sung_language(&rec);
+        if records.is_empty() {
+            let check_more_langs = matches!(lang, Some(SongLanguage::Ko | SongLanguage::Ja));
+            seen_langs.push(lang);
+            records.push(rec);
+            if !check_more_langs {
+                break;
+            }
+        } else if !seen_langs.contains(&lang) {
+            seen_langs.push(lang);
+            records.push(rec);
+        }
+    }
+    Ok(records)
+}
+
 impl LyricsProviderPort for KugouLyricsAdapter {
     fn fetch(
         &self,
@@ -162,37 +242,26 @@ impl LyricsProviderPort for KugouLyricsAdapter {
     ) -> Result<Vec<LyricsRecord>, String> {
         // Kugou's lyric search finds many songs only when asked as "Artist - Title".
         let (title, artist) = search_query_parts(track_name, artist_name);
-        let candidates = self.search_candidates(&format!("{artist} - {title}"), duration_sec)?;
-        let mut ranked: Vec<(MatchRank, Candidate)> = candidates
-            .into_iter()
-            .filter_map(|c| {
-                let rank = match_track(
-                    (track_name, artist_name, duration_sec),
-                    (&c.title, &c.artists, c.duration_sec),
-                )?;
-                Some((rank, c))
-            })
-            .collect();
-        ranked.sort_by_key(|(rank, _)| *rank);
-
-        for (_, c) in ranked.into_iter().take(6) {
-            if let Some(krc) = self.download_krc(&c.id, &c.accesskey)? {
-                // The search can list another release's file under the plain title.
-                let name = krc_title(&krc).unwrap_or(&c.title).to_string();
-                if !same_version(track_name, &name) {
-                    continue;
-                }
-                return Ok(vec![LyricsRecord {
-                    track_name: Some(name),
-                    duration: (c.duration_sec > 0.0).then_some(c.duration_sec),
-                    word_romaji: parse_krc_romaji(&krc),
-                    word_lyrics: Some(krc),
-                    source: LyricsSource::Kugou,
-                    ..Default::default()
-                }]);
+        let mut ranked: Vec<(MatchRank, Candidate)> = Vec::new();
+        for keyword in search_keywords(artist, title) {
+            let candidates = self.search_candidates(&keyword, duration_sec)?;
+            ranked = candidates
+                .into_iter()
+                .filter_map(|c| {
+                    let rank = match_track(
+                        (track_name, artist_name, duration_sec),
+                        (&c.title, &c.artists, c.duration_sec),
+                    )?;
+                    Some((rank, c))
+                })
+                .collect();
+            if !ranked.is_empty() {
+                break;
             }
         }
-        Ok(Vec::new())
+        ranked.sort_by_key(|(rank, _)| *rank);
+
+        select_kugou_records(track_name, ranked, |c| self.download_krc(&c.id, &c.accesskey))
     }
 }
 
@@ -226,5 +295,62 @@ mod tests {
         let krc = decode_krc(&encode_base64(&bytes)).unwrap();
         assert_eq!(krc, plain);
         assert_eq!(parse_krc_romaji(&krc), vec![vec!["da re ".to_string()]]);
+    }
+
+    #[test]
+    fn generates_case_fallback_search_keywords() {
+        let kw = search_keywords("Hearts2Hearts", "Iconic Heart");
+        assert_eq!(kw[0], "Hearts2Hearts - Iconic Heart");
+        assert!(kw.contains(&"Hearts2Hearts - ICONIC HEART".to_string()));
+
+        let kw2 = search_keywords("Ive", "LOOKS CAN KILL");
+        assert_eq!(kw2[0], "Ive - LOOKS CAN KILL");
+        assert!(kw2.contains(&"IVE - Looks Can Kill".to_string()));
+    }
+
+    #[test]
+    fn returns_first_krc_per_language_when_first_is_korean_or_japanese() {
+        let cand = |id: &str| {
+            (
+                (0u8, 0i64),
+                Candidate {
+                    id: id.into(),
+                    accesskey: "k".into(),
+                    duration_sec: 189.0,
+                    title: "ICONIC HEART".into(),
+                    artists: "Hearts2Hearts".into(),
+                },
+            )
+        };
+        let krc_for = |ch: &str| {
+            let line: String = (0..25).map(|i| format!("<{},50,0>{ch}", i * 50)).collect();
+            format!("[ti:ICONIC HEART]\n[1000,2000]{line}")
+        };
+        let ranked = vec![cand("ko1"), cand("ko2"), cand("ja1"), cand("ja2")];
+        let mut calls = 0;
+        let out = select_kugou_records("ICONIC HEART", ranked, |c| {
+            calls += 1;
+            let body = if c.id.starts_with("ko") {
+                krc_for("밤")
+            } else {
+                krc_for("あ")
+            };
+            Ok(Some(body))
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(out.len(), 2);
+        assert_eq!(sung_language(&out[0]), Some(SongLanguage::Ko));
+        assert_eq!(sung_language(&out[1]), Some(SongLanguage::Ja));
+
+        // English first result stops immediately without downloading candidates 2..6.
+        let mut en_calls = 0;
+        let en_out = select_kugou_records("Song", vec![cand("en1"), cand("en2")], |_| {
+            en_calls += 1;
+            Ok(Some(krc_for("la")))
+        })
+        .unwrap();
+        assert_eq!(en_calls, 1);
+        assert_eq!(en_out.len(), 1);
     }
 }

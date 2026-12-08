@@ -3,6 +3,8 @@
 mod application;
 mod domain;
 mod infrastructure;
+#[cfg(test)]
+mod lyric_lab;
 mod presentation;
 
 use application::AppServices;

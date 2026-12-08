@@ -39,7 +39,18 @@ pub fn parse_ttml_time(raw: &str) -> Option<i64> {
     }
 }
 
-fn unescape_xml(s: &str) -> String {
+/// Decodes XML/HTML entities in lyric text. Some providers double-escape (`&amp;apos;`),
+/// so a second pass runs when the first one still leaves an entity behind.
+pub(crate) fn unescape_xml(s: &str) -> String {
+    let once = unescape_once(s);
+    if once.len() < s.len() && once.contains('&') {
+        unescape_once(&once)
+    } else {
+        once
+    }
+}
+
+fn unescape_once(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -258,7 +269,8 @@ fn parse_p_inner(inner: &str, p_begin: i64, p_end: i64) -> Option<LyricLine> {
         return None;
     }
 
-    let leading_utf16 = (text.len() - text.trim_start().len()) as u32;
+    let leading = &text[..text.len() - text.trim_start().len()];
+    let leading_utf16 = leading.encode_utf16().count() as u32;
     let start_ms = words.first().map(|w| w.start_ms).unwrap_or(p_begin);
     let end_ms = words
         .last()
@@ -370,5 +382,17 @@ mod tests {
         assert_eq!(lines[1].words.len(), 2);
         assert_eq!(lines[1].words[1].text, "& Roll");
         assert_eq!(lines[1].background.as_ref().unwrap().words[0].start_ms, 15_500);
+    }
+
+    #[test]
+    fn word_offsets_skip_multibyte_leading_space_in_utf16_units() {
+        // U+3000 is 3 bytes but 1 UTF-16 unit.
+        let sample = "<p begin=\"00:01.000\" end=\"00:03.000\">\
+            <span begin=\"00:01.000\" end=\"00:02.000\">\u{3000}夜</span>\
+            <span begin=\"00:02.000\" end=\"00:03.000\">空</span></p>";
+        let lines = parse_ttml(sample);
+        assert_eq!(lines[0].text, "夜空");
+        assert_eq!(lines[0].words[1].utf16_start, 1);
+        assert_eq!(lines[0].words[1].utf16_len, 1);
     }
 }

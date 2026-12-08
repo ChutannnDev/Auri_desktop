@@ -47,7 +47,7 @@ Features and layout: see `PROJECT_OVERVIEW.md`.
 
 ## 5. Settings
 
-- Stored in `%APPDATA%\Spotybuds\settings.json`.
+- Stored in `%APPDATA%\Auri\settings.json`.
 - Every field has a default (`#[serde(default)]`), so adding one never wipes a user's existing settings.
 - Values are validated and clamped when loaded, not only when changed in the UI.
 
