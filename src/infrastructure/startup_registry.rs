@@ -1,4 +1,4 @@
-use crate::domain::StartupPort;
+use crate::domain::{StartupMode, StartupPort};
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -20,8 +20,18 @@ impl RegistryStartupAdapter {
     }
 }
 
+pub const STANDBY_ARG: &str = "--standby";
+
+fn format_run_command(exe: &str, mode: StartupMode) -> Option<String> {
+    match mode {
+        StartupMode::Off => None,
+        StartupMode::AtLogin => Some(format!("\"{exe}\"")),
+        StartupMode::WhenMediaPlays => Some(format!("\"{exe}\" {STANDBY_ARG}")),
+    }
+}
+
 impl StartupPort for RegistryStartupAdapter {
-    fn set_run_at_login(&self, enabled: bool) -> Result<(), String> {
+    fn set_startup_mode(&self, mode: StartupMode) -> Result<(), String> {
         unsafe {
             let subkey = wide(RUN_SUBKEY);
             let mut hkey = HKEY::default();
@@ -37,11 +47,12 @@ impl StartupPort for RegistryStartupAdapter {
             }
 
             let val_name = wide(VALUE_NAME);
-            let res = if enabled {
+            let res = if mode.runs_at_login() {
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("Failed to resolve current_exe: {e}"))?;
-                let quoted = format!("\"{}\"", exe.display());
-                let wval = wide(&quoted);
+                let cmd = format_run_command(&exe.display().to_string(), mode)
+                    .unwrap_or_default();
+                let wval = wide(&cmd);
                 let byte_slice = std::slice::from_raw_parts(
                     wval.as_ptr() as *const u8,
                     wval.len() * std::mem::size_of::<u16>(),
@@ -66,5 +77,23 @@ impl StartupPort for RegistryStartupAdapter {
             let _ = RegCloseKey(hkey);
             res
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_run_command_per_startup_mode() {
+        assert_eq!(format_run_command("C:\\Auri\\auri.exe", StartupMode::Off), None);
+        assert_eq!(
+            format_run_command("C:\\Auri\\auri.exe", StartupMode::AtLogin).as_deref(),
+            Some("\"C:\\Auri\\auri.exe\"")
+        );
+        assert_eq!(
+            format_run_command("C:\\Auri\\auri.exe", StartupMode::WhenMediaPlays).as_deref(),
+            Some("\"C:\\Auri\\auri.exe\" --standby")
+        );
     }
 }

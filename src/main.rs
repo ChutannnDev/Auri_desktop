@@ -20,17 +20,22 @@ use infrastructure::settings_store::JsonSettingsStore;
 use infrastructure::single_instance::SingleInstanceGuard;
 use infrastructure::smtc_adapter::WindowsSmtcAdapter;
 use infrastructure::spotify_bridge::SpotifyBridge;
-use infrastructure::startup_registry::RegistryStartupAdapter;
+use infrastructure::startup_registry::{RegistryStartupAdapter, STANDBY_ARG};
 use domain::LyricsProviderPort;
-use presentation::window::run_native_island;
+use presentation::window::{run_native_island, wake_existing_instance};
 use std::sync::Arc;
 
 fn main() {
     error_log::install_panic_hook();
 
+    let start_in_standby = std::env::args().any(|arg| arg == STANDBY_ARG);
+
     let Some(_instance_guard) =
         SingleInstanceGuard::acquire("Local\\Auri_SingleInstance_Mutex_v1")
     else {
+        if !start_in_standby {
+            wake_existing_instance();
+        }
         return;
     };
 
@@ -53,7 +58,7 @@ fn main() {
         Box::new(SpotifyBridge::start()),
     ));
 
-    if let Err(err) = run_native_island(services) {
+    if let Err(err) = run_native_island(services, start_in_standby) {
         error_log::log_error(&format!("Auri failed to start: {err}"));
         eprintln!("Auri failed to start: {err}");
     }

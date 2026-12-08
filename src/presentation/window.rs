@@ -1,8 +1,9 @@
 use crate::application::AppServices;
 use crate::domain::lrc::find_active_line_index;
 use crate::domain::{
-    AppSettings, ExpandTrigger, LyricsProviderPort, LyricsSource, MediaAction, MediaSessionPort, MediaSource,
-    MediaState, PillStyle, RomajiMode, RomanizerPort, SettingsPort, StartupPort, TrackLyrics,
+    AppSettings, ExpandTrigger, LyricsProviderPort, LyricsSource, MediaAction, MediaSessionPort,
+    MediaSource, MediaState, PillStyle, RomajiMode, RomanizerPort, SettingsPort, StartupMode,
+    StartupPort, TrackLyrics,
 };
 use crate::presentation::monitors::{
     enable_per_monitor_dpi, enumerate_monitors, get_monitor, monitor_for_point,
@@ -30,9 +31,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
+    GetCursorPos, GetMessageW, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -42,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_WAKE: u32 = 0x8001;
+const WM_APP_MANUAL_LAUNCH: u32 = 0x8005;
 const HOTKEY_CLICK_THROUGH: i32 = 1;
 const DRAG_THRESHOLD_PX: i32 = 4;
 
@@ -68,6 +71,9 @@ struct SharedBackendState {
     lyrics_sources: Vec<LyricsSource>,
     /// Id of the newest lyrics request; only its result may change `lyrics`.
     lyrics_request: u64,
+    /// Started silently at login (`--standby`); cleared as soon as Spotify opens, media plays,
+    /// or the user manually launches Auri.
+    standby_waiting: bool,
     dirty: bool,
 }
 
@@ -107,6 +113,7 @@ impl Default for SharedBackendState {
             lyrics_choices: HashMap::new(),
             lyrics_sources: Vec::new(),
             lyrics_request: 0,
+            standby_waiting: false,
             dirty: true,
         }
     }
@@ -120,7 +127,7 @@ struct UiController {
     settings_shared: Arc<Mutex<SettingsSharedState>>,
     control_tx: mpsc::Sender<MediaAction>,
     save_settings: Box<dyn Fn(&AppSettings)>,
-    _apply_startup: Box<dyn Fn(bool)>,
+    _apply_startup: Box<dyn Fn(StartupMode)>,
     is_hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<UiAction>,
@@ -151,6 +158,67 @@ thread_local! {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn wake_existing_instance() {
+    unsafe {
+        let class_name = wide("AuriNativeIslandClass");
+        let title = wide("Auri");
+        if let Ok(hwnd) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(hwnd, WM_APP_MANUAL_LAUNCH, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn is_spotify_window_open() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, BOOL};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(proc_handle);
+            if ok && len > 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]);
+                if path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("spotify.exe"))
+                {
+                    *(lparam.0 as *mut bool) = true;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut found = false;
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut bool as isize));
+    }
+    found
 }
 
 fn seek_ms_from_x(x: f32, left: f32, right: f32, duration_ms: i64) -> i64 {
@@ -205,7 +273,7 @@ fn repaint_now(hwnd: HWND) {
             return;
         };
 
-        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty) = {
+        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty, standby_waiting) = {
             let mut guard = ui.shared.lock().unwrap();
             let is_playing = guard.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
             let display_ms = if is_playing {
@@ -222,6 +290,7 @@ fn repaint_now(hwnd: HWND) {
                 display_ms,
                 is_playing,
                 bd,
+                guard.standby_waiting,
             )
         };
 
@@ -254,7 +323,8 @@ fn repaint_now(hwnd: HWND) {
         let display_ms = ui.seek_preview_ms.unwrap_or(display_ms);
         let is_idle = media.is_none();
         let is_expanded = settings.pinned_expanded || ui.is_hovered || ui.seeking_bar.is_some();
-        let should_hide = settings.should_hide_when_idle() && is_idle && !is_expanded;
+        let should_hide =
+            standby_waiting || (settings.should_hide_when_idle() && is_idle && !is_expanded);
 
         if should_hide {
             if ui.is_visible {
@@ -493,6 +563,16 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_WAKE => {
             UI_STATE.with(|c| {
                 if let Some(ui) = c.borrow_mut().as_mut() {
+                    ui.dirty = true;
+                }
+            });
+            repaint_now(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_MANUAL_LAUNCH => {
+            UI_STATE.with(|c| {
+                if let Some(ui) = c.borrow_mut().as_mut() {
+                    ui.shared.lock().unwrap().standby_waiting = false;
                     ui.dirty = true;
                 }
             });
@@ -963,6 +1043,7 @@ thread_local! {
 
 pub fn run_native_island<M, L, R, S, U>(
     services: Arc<AppServices<M, L, R, S, U>>,
+    start_in_standby: bool,
 ) -> windows::core::Result<()>
 where
     M: MediaSessionPort,
@@ -974,9 +1055,13 @@ where
     enable_per_monitor_dpi();
 
     let initial_settings = services.load_settings();
+    if initial_settings.startup_mode.runs_at_login() {
+        let _ = services.apply_startup(initial_settings.startup_mode);
+    }
     let shared = Arc::new(Mutex::new(SharedBackendState {
         media_source: initial_settings.media_source,
         lyrics_choices: initial_settings.lyrics_choices.clone(),
+        standby_waiting: start_in_standby,
         ..Default::default()
     }));
     let settings_shared = Arc::new(Mutex::new(SettingsSharedState {
@@ -1045,6 +1130,9 @@ where
                     if let Ok(media_opt) = svc.poll_media(source) {
                         // Stamped now: the position belongs to this moment, not after lyric work.
                         let now = Instant::now();
+                        let standby_check = st.lock().unwrap().standby_waiting;
+                        let wake_from_standby =
+                            standby_check && (media_opt.is_some() || is_spotify_window_open());
                         // Built before locking: romanizing must not stall the UI thread.
                         let choice = media_opt.as_ref().and_then(|m| {
                             st.lock().unwrap().lyrics_choices.get(&m.track_key()).copied()
@@ -1059,6 +1147,11 @@ where
                         let mut wake = false;
                         {
                             let mut guard = st.lock().unwrap();
+                            if wake_from_standby && guard.standby_waiting {
+                                guard.standby_waiting = false;
+                                guard.dirty = true;
+                                wake = true;
+                            }
                             if guard.lyrics_sources != sources {
                                 guard.lyrics_sources = sources;
                                 wake = true;
@@ -1281,8 +1374,9 @@ where
                 last_active_idx: None,
                 lyric_slide_px: 0.0,
                 last_tick_instant: Instant::now(),
-                is_visible: !initial_settings.should_hide_when_idle()
-                    || initial_settings.pinned_expanded,
+                is_visible: !start_in_standby
+                    && (!initial_settings.should_hide_when_idle()
+                        || initial_settings.pinned_expanded),
                 taskbar_top: None,
                 last_origin: (0, 6),
                 last_size: (112, 34),
@@ -1296,8 +1390,8 @@ where
 
         set_window_click_through(hwnd, initial_settings.click_through);
 
-        let show_initially =
-            !initial_settings.should_hide_when_idle() || initial_settings.pinned_expanded;
+        let show_initially = !start_in_standby
+            && (!initial_settings.should_hide_when_idle() || initial_settings.pinned_expanded);
         if show_initially {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             enforce_topmost(hwnd);
