@@ -1,6 +1,6 @@
 # Auri — Project Overview
 
-> Ultra-lightweight native Windows Dynamic Island for **Spotify synced lyrics** (with offline JP/KR/ZH romanization) and upcoming **realtime video subtitles/captions**, inspired by **Komo Island's** layout and built in **Pure Rust (Win32 + Direct2D + DirectWrite)** so it runs effortlessly even on a 2010 PC.
+> Ultra-lightweight native Windows Dynamic Island for **Spotify & media synced lyrics** (with offline JP/KR/ZH romanization) and upcoming **realtime video subtitles/captions**, inspired by **Komo Island's** layout and built in **Pure Rust (Win32 + Direct2D + DirectWrite)** so it runs effortlessly even on low-end PCs.
 
 ---
 
@@ -8,36 +8,36 @@
 
 | Feature | Status | Scope / Notes | Module |
 | --- | --- | --- | --- |
-| **Music Player (Spotify / SMTC)** | Built (v0.2) | Zero-login Windows SMTC detection, album art, adaptive accent color, Prev / Play-Pause / Next controls | `src/infrastructure/smtc_adapter.rs` |
-| **Realtime Synced Lyrics (Karaoke)** | Built (v0.2) | Spotify's own lyrics through the Spotify bridge when active; otherwise AMLL TTML, Kugou KRC, NetEase YRC/LRC and LRCLIB queried together; picked by title and language version (JP/KR/CN), then timing, then karaoke-sized word splitting; word-by-word glow (estimated for line-synced sources); interlude dots; backing vocals (bracketed or TTML `x-bg`) on their own row under the main line; timing offset (`-3.0s` to `+3.0s`) | `src/domain/matching.rs`, `src/domain/lrc.rs`, `src/infrastructure/*_adapter.rs` |
-| **Offline JP / KR / ZH Romanization** | Built (v0.2) | Local Romaji (`kakasi`), Korean Revised Romanization, Chinese Pinyin (`pinyin`), `Both / Romaji / Orig` toggle | `src/infrastructure/romanizer_adapter.rs` |
-| **Topmost Fullscreen Priority** | Built (v0.2) | `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE` + 1s watchdog; floats over fullscreen browsers & borderless games without stealing focus | `src/presentation/window.rs` |
-| **Komo-Style Island Layout (`720 × 280`)** | Built (v0.3) | Top tab bar (`♪ Music` + `Subtitles (Soon)`), right-aligned controls (`Romaji`, `-`/`+` offset, `Pin`, `×`), side-by-side Player (`92×92` art + controls) & rolling karaoke Lyrics | `src/presentation/renderer.rs` |
-| **Realtime Video Subtitles / Captions** | Incoming (v0.4) | Live captions/subtitles for YouTube, streams, and local videos inside the island or floating subtitle strip | *Planned* |
+| **Music Player (Spotify / SMTC)** | Built | Zero-login Windows SMTC detection, album art, adaptive accent color, Prev / Play-Pause / Next, click & drag progress-bar seeking | `src/infrastructure/smtc_adapter.rs` |
+| **Realtime Synced Lyrics (Karaoke)** | Built | Prioritizes Spotify's own lyrics via the Spicetify bridge in Auto mode; otherwise queries AMLL TTML DB, Kugou (KRC), NetEase (YRC/LRC), QQ Music, LRCLIB, and Musixmatch in parallel; ranked by sync/instrumental, title match, non-conflicting timing, word/syllable timing, lyric accuracy, artist match, non-credit content, cross-source support, word splitting, and provider tie-breaker; global (`-10s`..`+10s`) and per-song (`-10s`..`+10s`) offsets | `src/domain/matching.rs`, `src/domain/lrc.rs`, `src/domain/ttml.rs`, `src/infrastructure/*_adapter.rs` |
+| **Offline JP / KR / ZH Romanization** | Built | Local Romaji (`kakasi`), Korean Revised Romanization, Chinese Pinyin (`pinyin`), `Both / Romaji / Orig` toggle | `src/infrastructure/romanizer_adapter.rs` |
+| **Topmost Fullscreen Priority** | Built | `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE` + 1s watchdog; floats over fullscreen browsers & borderless games without stealing focus; `Ctrl+Alt+L` click-through lock | `src/presentation/window.rs` |
+| **Komo-Style Island & Settings UI** | Built | Closed pill (`Lyrics`, `Title`, `Minimal`) + Expanded island (`Side-by-Side`, `Lyrics Stage`, `Compact`), `Animated` / `Ambient` / `Solid` backgrounds, `Top` / `Bottom` / `Floating` positions, resizable borderless Settings window with interactive sliders & tooltips | `src/presentation/renderer.rs`, `src/presentation/settings_window.rs`, `src/presentation/monitors.rs`, `src/presentation/tray.rs` |
+| **Flexible Startup & Media Watcher** | Built | `Off`, `On Windows`, and `When media plays` (headless `auri.exe --watch` launcher that starts Auri whenever Spotify opens or media plays) | `src/infrastructure/startup_registry.rs`, `src/infrastructure/single_instance.rs` |
+| **Realtime Video Subtitles / Captions** | Planned | Live captions/subtitles for YouTube, streams, and local videos inside the island or floating subtitle strip | *Planned* |
 
 ---
 
 ## 2 · Island UI & Layout (Komo-Inspired)
 
-Auri adopts the **Komo Island** spatial model while staying strictly focused on **Music + Lyrics** (and later **Video Subtitles**):
+Auri adopts the **Komo Island** spatial model with scalable sizing (`50%`–`250%`), opacity (`0%`–`100%`), and multi-monitor positioning (`Top`, `Bottom`, `Floating`):
 
-### Closed Pill (Top-Center)
-- **Idle Pill (`210 × 40`)**: Minimal obsidian capsule with pulsing status dot and brand label.
-- **Live Music Pill (`520 × 58`)**: Rounded album art on the left, realtime word-by-word karaoke lyric + Romaji/Pinyin in the center, and a 4-bar equalizer on the right tinted to the album cover's dominant color.
+### Closed Pill
+- **Idle Pill**: Minimal capsule with status indicator and brand label (or hidden when **Hide when nothing plays** is enabled).
+- **Live Music Pill**: Selectable closed pill style (**Lyrics**, **Title**, or **Minimal**), rounded album art, realtime word-by-word karaoke lyric + Romaji/Pinyin, and a 4-bar equalizer (freezes cleanly when paused).
 
-### Expanded Island (`720 × 280` Komo-Style Wide Frame)
-- **Top Bar**: Feature tabs (currently `Music`, later `Subtitles` + `Quick Settings`) with Pin (`Pin` / auto-collapse) and Close (`×`) pinned to the right end.
-- **Player Appearances (Planned Looks)**:
-  1. **Side-by-Side (Default Komo Look)**: Left column = large album art, track title/artist, progress bar & transport controls; Right column = rolling synced karaoke lyrics + Romaji (falls back to clean empty state if no lyrics exist).
-  2. **Lyrics Stage**: Centered rolling multi-line karaoke lyrics with compact header & bottom transport bar (current v0.2 layout).
+### Expanded Island
+- **Header Controls**: Track/status tabs and right-aligned controls (**Romaji** mode, **Pin**, **Settings**, **Close**).
+- **Player Layouts**:
+  1. **Side-by-Side (Default)**: Left column = album art, track title/artist, interactive progress bar & transport controls; Right column = rolling synced karaoke lyrics + Romaji.
+  2. **Lyrics Stage**: Centered rolling multi-line karaoke lyrics with compact header & bottom transport bar.
   3. **Compact Player**: Album art, title/artist, progress bar, and transport controls without lyrics.
-- **Detached Lyrics / Subtitle Bar (Planned)**: Optional standalone floating strip for singing along or watching fullscreen videos.
 
 ---
 
 ## 3 · Incoming Feature — Realtime Video Subtitles / Captions
 
-Planned next major milestone after finalizing the Komo-style Music UI:
+Planned next major milestone:
 - **Goal**: Display live, low-latency subtitles/captions in the Dynamic Island (or a bottom/top subtitle pill) while watching videos in Chrome, Edge, YouTube, Twitch, or local media players.
 - **Planned Approach (Lightweight-First)**:
   - Capture system audio via **Windows WASAPI Loopback** (zero virtual audio cable required) or hook into **Windows Live Captions** when available.
@@ -48,19 +48,19 @@ Planned next major milestone after finalizing the Komo-style Music UI:
 
 ## 4 · Tech Stack & Clean Architecture
 
-Built for **minimum RAM, minimum CPU, and instant startup** on low-end / 2010-era Windows hardware:
+Built for **minimum RAM, minimum CPU, and instant startup**:
 - **Language & UI**: Pure Rust + **Win32 + Direct2D + DirectWrite** (`UpdateLayeredWindow`, zero WebView2, zero Chromium, zero Node.js, zero `tokio`).
-- **Footprint**: ~**5 MB** standalone `.exe`, ~**8–15 MB RAM**, adaptive **15 ms** (playing/animating) / **250 ms** (idle/paused) render timer using CPU software Direct2D (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`).
+- **Footprint**: ~**5.3 MB** standalone `.exe`, adaptive **15 ms** (playing/animating) / **250 ms** (idle/paused) render timer using CPU software Direct2D (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`).
 
 ### Layer Structure (`src/`)
 Dependency rule points strictly inward: `domain` ← `application` ← `infrastructure` & `presentation`.
 
 | Layer | Files | Responsibility |
 | --- | --- | --- |
-| **Domain** | `src/domain/mod.rs`, `src/domain/lrc.rs` | Pure entities (`MediaState`, `LyricLine`, `TrackLyrics`, `AppSettings`), LRC/word-timing parser, language detection, port traits |
-| **Application** | `src/application/mod.rs` | `AppServices` orchestrating media polling, LRCLIB exact + search fallback, romanization, and per-track caching |
-| **Infrastructure** | `src/infrastructure/smtc_adapter.rs`, `lrclib_adapter.rs`, `romanizer_adapter.rs`, `settings_store.rs` | WinRT SMTC + 48×48 album art/color extraction, blocking `ureq` LRCLIB client, offline JP/KR/ZH romanizers, JSON settings I/O |
-| **Presentation** | `src/presentation/renderer.rs`, `window.rs`, `src/main.rs` | Direct2D/DirectWrite Dynamic Island renderer, layered topmost non-activating Win32 window, composition root |
+| **Domain** | `src/domain/mod.rs`, `src/domain/lrc.rs`, `src/domain/ttml.rs`, `src/domain/matching.rs` | Pure entities (`MediaState`, `LyricLine`, `TrackLyrics`, `AppSettings`, `StartupMode`), LRC/KRC/YRC & TTML parsers, language detection, lyrics ranking/matching, port traits |
+| **Application** | `src/application/mod.rs` | `AppServices` orchestrating media polling, Spotify bridge clock/lyrics priority, parallel online provider resolution, romanization, and per-track caching |
+| **Infrastructure** | `src/infrastructure/{smtc_adapter,spotify_bridge,amll_adapter,kugou_adapter,netease_adapter,qqmusic_adapter,lrclib_adapter,musixmatch_adapter,romanizer_adapter,settings_store,single_instance,startup_registry,error_log,update_check}.rs` | WinRT SMTC + album art/color extraction, loopback Spicetify HTTP bridge, 6 parallel blocking `ureq` lyrics adapters, offline JP/KR/ZH romanizers, JSON settings I/O, single-instance mutex + headless `--watch` startup launcher |
+| **Presentation** | `src/presentation/{renderer,settings_window,window,monitors,tray}.rs`, `src/main.rs` | Direct2D/DirectWrite Dynamic Island & Settings window renderers, layered topmost non-activating Win32 window, monitor/DPI helpers, system tray icon, composition root |
 
 ---
 
@@ -74,49 +74,47 @@ Dependency rule points strictly inward: `domain` ← `application` ← `infrastr
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `startup_mode` | `"Off" \| "AtLogin" \| "WhenMediaPlays"` | `"Off"` | Controls Windows login launch (`On Windows`) or headless `--watch` launcher (`When media plays`) |
+| `expand_trigger` | `"Hover" \| "Click"` | `"Click"` | How the closed pill expands |
+| `hide_when_idle` | `bool` | `false` | Hides the island when no media is playing |
+| `click_through` | `bool` | `false` | Click-through lock (`Ctrl+Alt+L`) |
+| `pinned_expanded` | `bool` | `false` | Keeps the island expanded instead of auto-collapsing |
+| `monitor_index` | `usize` | `0` | Target monitor index |
+| `island_position` | `"Left" \| "Center" \| "Right" \| "BottomLeft" \| "BottomCenter" \| "BottomRight" \| "Floating"` | `"Center"` | Island placement (plus `floating_pos` when `Floating`) |
+| `island_scale_pct` | `u32` | `100` | Island scale (`50`–`250`) |
+| `opacity_pct` | `u32` | `100` | Window opacity (`0`–`100`) |
+| `accent_mode` | `"AlbumArt" \| "Preset(usize)"` | `"AlbumArt"` | Adaptive album-art accent or preset color |
+| `bg_effect` | `"Animated" \| "Ambient" \| "Solid"` | `"Animated"` | Island background visual style |
+| `player_layout` | `"SideBySide" \| "LyricsStage" \| "Compact"` | `"SideBySide"` | Expanded island layout |
+| `pill_style` | `"Lyrics" \| "Title" \| "Minimal"` | `"Lyrics"` | Closed pill appearance |
 | `romaji_mode` | `"Both" \| "Romaji" \| "Original"` | `"Both"` | Controls whether original lyrics, JP/KR/ZH romanization, or both are shown |
-| `pinned_expanded` | `bool` | `false` | Keeps the island expanded instead of auto-collapsing on mouse leave |
-| `lyrics_choices` | map | `{}` | Lyrics source picked per song with Settings → Lyrics → "Wrong lyrics? Try next"; "Auto" removes it |
-| `offset_ms` | `i64` | `0` | Global lyrics timing offset in milliseconds (`-3000` to `+3000`, step `200`) |
-
-### Planned Settings Keys (v0.3–v0.4)
-- `player_layout`: `"side_by_side" | "lyrics_stage" | "compact"`
-- `auto_accent`: `bool` (album-art adaptive accent color)
-- `subtitles_enabled`: `bool` (toggle incoming realtime video captions)
+| `karaoke_effect` | `"Glow" \| "Sweep" \| "Fade"` | `"Glow"` | Active word highlight animation |
+| `lyrics_font_px` | `u32` | `18` | Lyrics font size (`8`–`48`) |
+| `offset_ms` | `i64` | `0` | Global lyrics timing offset in milliseconds (`-10000` to `+10000`) |
+| `song_offsets` | map | `{}` | Per-song timing offsets in milliseconds (`-10000` to `+10000`) |
+| `lyrics_choices` | map | `{}` | Per-song manual lyrics source override; `Auto` removes it |
+| `media_source` | `"SpotifyOnly" \| "AnyPlayer"` | `"SpotifyOnly"` | Media detection scope |
 
 ---
 
-## 6 · Spotify Bridge (optional)
+## 6 · Spotify Bridge (Optional)
 
-A [Spicetify](https://spicetify.app) extension (`spicetify/auri.js`) posts Spotify's own line-synced lyrics for the playing track to `http://127.0.0.1:47921/lyrics`. The listener (`src/infrastructure/spotify_bridge.rs`) is bound to loopback and accepts only Spotify's web origin. While lyrics for the playing Spotify track have arrived, the whole island shows them, unless an online source whose line times agree with Spotify's has real word timing or an intro that Spotify skips; otherwise the online providers are used.
+A [Spicetify](https://spicetify.app) extension (`spicetify/auri.js`) posts Spotify's own line-synced lyrics for the playing track to `http://127.0.0.1:47921/lyrics` and playback position to `/position`. The listener (`src/infrastructure/spotify_bridge.rs`) is bound to loopback (`127.0.0.1`) and accepts only Spotify's web origin (`https://xpui.app.spotify.com`).
 
-The extension also posts Spotify's playback position to `/position` every second and on play/pause. While that is recent (3 s) and names the playing track, it replaces the position Windows reports.
-
-Install once (Spotify restarts). After updating the script, copy it again and run `spicetify apply`:
-
-```powershell
-Copy-Item spicetify\auri.js "$(Split-Path (spicetify -c))\Extensions\"
-```
-
-```powershell
-spicetify config extensions auri.js
-```
-
-```powershell
-spicetify apply
-```
+- **Installer**: `installer/auri.iss` detects Spicetify automatically and installs + runs `spicetify apply` when selected.
+- **Priority**: In **Auto** mode, active Spotify bridge lyrics are prioritized above online sources; if unavailable (or overridden in Settings → Lyrics), Auri falls back seamlessly to the 6 online providers.
 
 ---
 
-## 7 · Build & Run
+## 7 · Build, Test & Installer
 
 ```powershell
-# Run unit tests (LRC parser, language detection, position interpolation, JP/KR/ZH romanization)
+# Run unit tests
 cargo test
 
-# Build optimized standalone executable (~5 MB)
-cargo build --release
+# Build release executable (output: target\release\auri.exe)
+cargo build --release --target-dir C:\Github\auri_desktop\Auri_desktop\target
 
-# Launch Auri
-.\target\release\auri.exe
+# Compile Inno Setup installer (output: dist\AuriSetup-1.1.0.exe)
+& "C:\Users\A\AppData\Local\Programs\Inno Setup 6\ISCC.exe" /O"C:\Github\auri_desktop\Auri_desktop\dist" installer\auri.iss
 ```
