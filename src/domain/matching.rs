@@ -512,7 +512,18 @@ pub fn has_missing_intro(full: &[LyricLine], other: &[LyricLine]) -> bool {
             .position(|(k, s)| k == key && (s - start).abs() <= SAME_RECORDING_MS)?;
         Some((i, at))
     });
-    shared.is_some_and(|(in_full, in_other)| in_full >= in_other + INTRO_EXTRA_LINES)
+    let Some((in_full, in_other)) = shared else {
+        return false;
+    };
+    if in_full >= in_other + INTRO_EXTRA_LINES {
+        return true;
+    }
+    // Even 1–2 extra opening lines count as a skipped intro when they start well before `other`.
+    in_full > in_other
+        && full
+            .first()
+            .zip(other.first())
+            .is_some_and(|((_, f_start), (_, o_start))| f_start + 1500 <= *o_start)
 }
 
 /// Fake/templated LRCs use hand-rounded stamps (xx.00/xx.50); real ones have 10ms resolution.
@@ -989,6 +1000,11 @@ mod tests {
         assert!(has_missing_intro(&full, &cut));
         assert!(!has_missing_intro(&cut, &full));
         assert!(!has_missing_intro(&full, &full));
+
+        // Even 1–2 intro lines that start well before Spotify's first line count.
+        let one_line_intro = parse_lrc("[00:03.00]intro hook\n[00:12.00]verse one");
+        let spotify_dots = parse_lrc("[00:00.00]\n[00:12.00]verse one");
+        assert!(has_missing_intro(&one_line_intro, &spotify_dots));
     }
 
     #[test]
