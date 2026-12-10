@@ -145,17 +145,20 @@ impl<
             (&clock.title, &clock.artist, 0.0),
         )
         .is_some_and(|(name_rank, _)| name_rank == 0);
-        if let (true, Some(position_ms)) = (same_track, clock.position_after(age_ms)) {
-            media.position_ms = if media.duration_ms > 0 {
-                position_ms.min(media.duration_ms)
-            } else {
-                position_ms
-            };
-            media.is_playing = clock.is_playing;
+        if same_track {
+            // Album cover never expires while on the same track (even when Spotify is backgrounded).
             if media.album_art.is_none() {
                 if let Some(url) = clock.art_url.as_deref() {
                     media.album_art = self.fetch_cached_art_url(url);
                 }
+            }
+            if let Some(position_ms) = clock.position_after(age_ms) {
+                media.position_ms = if media.duration_ms > 0 {
+                    position_ms.min(media.duration_ms)
+                } else {
+                    position_ms
+                };
+                media.is_playing = clock.is_playing;
             }
         }
     }
@@ -165,9 +168,9 @@ impl<
             return None;
         }
         if let Ok(guard) = self.art_url_cache.lock() {
-            if let Some((cached_url, art)) = guard.as_ref() {
+            if let Some((cached_url, Some(art))) = guard.as_ref() {
                 if cached_url == url {
-                    return art.as_ref().map(Arc::clone);
+                    return Some(Arc::clone(art));
                 }
             }
         }
@@ -183,8 +186,10 @@ impl<
                 .ok()?;
             decode_album_art_bytes(&bytes)
         });
-        if let Ok(mut guard) = self.art_url_cache.lock() {
-            *guard = Some((url.to_string(), art.as_ref().map(Arc::clone)));
+        if let Some(ref loaded) = art {
+            if let Ok(mut guard) = self.art_url_cache.lock() {
+                *guard = Some((url.to_string(), Some(Arc::clone(loaded))));
+            }
         }
         art
     }

@@ -1128,9 +1128,17 @@ where
                                     last_track_key.clear();
                                     guard.dirty = true;
                                 }
-                                Some(m) => {
+                                Some(mut m) => {
+                                    let key = m.track_key();
+                                    // Never drop already-loaded album art on a transient None poll for the same track.
+                                    if m.album_art.is_none() && guard.track_key == key {
+                                        if let Some(prev_art) =
+                                            guard.media.as_ref().and_then(|pm| pm.album_art.as_ref())
+                                        {
+                                            m.album_art = Some(Arc::clone(prev_art));
+                                        }
+                                    }
                                     let m_arc = Arc::new(m);
-                                    let key = m_arc.track_key();
                                     let was_none = guard.media.is_none();
                                     let estimated = if guard
                                         .media
