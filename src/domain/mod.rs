@@ -186,7 +186,6 @@ pub enum KaraokeEffect {
     Bounce,
     Sweep,
     Highlight,
-    LineSweep,
     LineFocus,
     Fade,
 }
@@ -197,8 +196,7 @@ impl KaraokeEffect {
             Self::Glow => Self::Bounce,
             Self::Bounce => Self::Sweep,
             Self::Sweep => Self::Highlight,
-            Self::Highlight => Self::LineSweep,
-            Self::LineSweep => Self::LineFocus,
+            Self::Highlight => Self::LineFocus,
             Self::LineFocus => Self::Fade,
             Self::Fade => Self::Glow,
         }
@@ -210,7 +208,6 @@ impl KaraokeEffect {
             Self::Bounce => "Bounce",
             Self::Sweep => "Sweep",
             Self::Highlight => "Highlight",
-            Self::LineSweep => "Line Sweep",
             Self::LineFocus => "Line Focus",
             Self::Fade => "Line Fade",
         }

@@ -727,115 +727,46 @@ impl IslandRenderer {
             };
 
             // Line-level effects (or lines without timed words): light the whole line.
-            if matches!(
-                effect,
-                KaraokeEffect::Fade | KaraokeEffect::LineSweep | KaraokeEffect::LineFocus
-            ) || words.is_empty()
+            if matches!(effect, KaraokeEffect::Fade | KaraokeEffect::LineFocus) || words.is_empty()
             {
-                match effect {
-                    KaraokeEffect::LineSweep if !words.is_empty() => {
-                        // Crisp continuous left-to-right progress sweep across the whole line.
-                        self.dc_rt.DrawTextLayout(
-                            origin,
-                            layout,
-                            self.set_brush(dim_color),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                        let mut metrics = DWRITE_TEXT_METRICS::default();
-                        let (lit_left, lit_width) = if layout.GetMetrics(&mut metrics).is_ok() {
-                            (rect.left + metrics.left, metrics.widthIncludingTrailingWhitespace)
-                        } else {
-                            (rect.left, rect.right - rect.left)
-                        };
-                        let sweep_right = (lit_left + lit_width * line_frac).min(rect.right);
-                        if sweep_right > lit_left + 0.5 {
-                            let clip = D2D_RECT_F {
-                                left: rect.left,
-                                top: rect.top,
-                                right: sweep_right,
-                                bottom: rect.bottom,
+                if effect == KaraokeEffect::LineFocus {
+                    // Clean whole-line highlight with a sleek bottom underline progress bar.
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut metrics).is_ok() && metrics.width > 2.0 {
+                        let bx0 = (rect.left + metrics.left).max(rect.left);
+                        let bx1 = (rect.left + metrics.left + metrics.width).min(rect.right);
+                        let by = (rect.top + metrics.top + metrics.height + 1.0 * scale)
+                            .min(rect.bottom - 1.8 * scale);
+                        let bar_r = bx0 + (bx1 - bx0) * line_frac;
+                        if bar_r > bx0 + 1.5 {
+                            let bar = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bx0,
+                                    top: by,
+                                    right: bar_r,
+                                    bottom: by + 1.8 * scale,
+                                },
+                                radiusX: 0.9 * scale,
+                                radiusY: 0.9 * scale,
                             };
-                            self.dc_rt
-                                .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                            self.dc_rt.DrawTextLayout(
-                                origin,
-                                layout,
-                                self.set_brush(lit_color),
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            self.dc_rt.FillRoundedRectangle(
+                                &bar,
+                                self.set_brush(rgba(
+                                    lit_color.r,
+                                    lit_color.g,
+                                    lit_color.b,
+                                    0.72 * enter,
+                                )),
                             );
-                            self.dc_rt.PopAxisAlignedClip();
                         }
-                    }
-                    KaraokeEffect::LineFocus => {
-                        // Sleek subtle frosted pill backdrop + crisp bottom progress hairline.
-                        let mut metrics = DWRITE_TEXT_METRICS::default();
-                        if layout.GetMetrics(&mut metrics).is_ok() && metrics.width > 2.0 {
-                            let pad_x = 7.0 * scale;
-                            let pad_y = 2.0 * scale;
-                            let bx0 = (rect.left + metrics.left - pad_x).max(rect.left);
-                            let bx1 = (rect.left + metrics.left + metrics.width + pad_x).min(rect.right);
-                            let by0 = (rect.top + metrics.top - pad_y).max(rect.top);
-                            let by1 = (rect.top + metrics.top + metrics.height + pad_y).min(rect.bottom);
-                            if bx1 > bx0 + 4.0 && by1 > by0 + 4.0 {
-                                let bg = D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F {
-                                        left: bx0,
-                                        top: by0,
-                                        right: bx1,
-                                        bottom: by1,
-                                    },
-                                    radiusX: 6.0 * scale,
-                                    radiusY: 6.0 * scale,
-                                };
-                                self.dc_rt.FillRoundedRectangle(
-                                    &bg,
-                                    self.set_brush(rgba(
-                                        lit_color.r,
-                                        lit_color.g,
-                                        lit_color.b,
-                                        0.10 * enter,
-                                    )),
-                                );
-                                let bar_r = bx0 + (bx1 - bx0) * line_frac;
-                                if bar_r > bx0 + 2.0 {
-                                    let bar = D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: bx0 + 4.0 * scale,
-                                            top: by1 - 1.6 * scale,
-                                            right: (bar_r - 4.0 * scale).max(bx0 + 4.0 * scale),
-                                            bottom: by1,
-                                        },
-                                        radiusX: 0.8 * scale,
-                                        radiusY: 0.8 * scale,
-                                    };
-                                    self.dc_rt.FillRoundedRectangle(
-                                        &bar,
-                                        self.set_brush(rgba(
-                                            lit_color.r,
-                                            lit_color.g,
-                                            lit_color.b,
-                                            0.55 * enter,
-                                        )),
-                                    );
-                                }
-                            }
-                        }
-                        self.dc_rt.DrawTextLayout(
-                            origin,
-                            layout,
-                            self.set_brush(lit_color),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
-                    _ => {
-                        self.dc_rt.DrawTextLayout(
-                            origin,
-                            layout,
-                            self.set_brush(lit_color),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
                     }
                 }
+                self.dc_rt.DrawTextLayout(
+                    origin,
+                    layout,
+                    self.set_brush(lit_color),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
                 return;
             }
 
