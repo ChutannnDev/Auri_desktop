@@ -44,8 +44,8 @@
     const pos = Math.round(Spicetify.Player.getProgress());
     const playing = Spicetify.Player.isPlaying();
     const expected = lastSentPlaying ? lastSentPos + elapsed : lastSentPos;
-    const jumped = Math.abs(pos - expected) > 250;
-    if (jumped || playing !== lastSentPlaying || elapsed >= 450) {
+    const jumped = Math.abs(pos - expected) > 100;
+    if (jumped || playing !== lastSentPlaying || elapsed >= 250) {
       sendPosition();
     }
   };

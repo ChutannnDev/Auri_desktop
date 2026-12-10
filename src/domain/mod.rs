@@ -720,6 +720,9 @@ pub trait LyricsBridgePort: Send + Sync + 'static {
 
     /// The most recently received position and how many milliseconds ago it arrived.
     fn clock(&self) -> Option<(BridgeClock, i64)>;
+
+    /// Optional callback invoked immediately when new position or lyrics arrive from Spotify.
+    fn set_wake_callback(&self, _cb: Box<dyn Fn() + Send + Sync>) {}
 }
 
 pub trait RomanizerPort: Send + Sync + 'static {

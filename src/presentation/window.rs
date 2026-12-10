@@ -122,6 +122,7 @@ struct UiController {
     control_tx: mpsc::Sender<MediaAction>,
     save_settings: Box<dyn Fn(&AppSettings)>,
     _apply_startup: Box<dyn Fn(StartupMode)>,
+    live_clock: Box<dyn Fn(&MediaState) -> Option<(i64, bool)>>,
     is_hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<UiAction>,
@@ -206,7 +207,7 @@ fn repaint_now(hwnd: HWND) {
             return;
         };
 
-        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty) = {
+        let (media, lyrics, loading_lyrics, mut display_ms, mut is_playing, backend_dirty) = {
             let mut guard = ui.shared.lock().unwrap();
             let is_playing = guard.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
             let display_ms = if is_playing {
@@ -225,6 +226,15 @@ fn repaint_now(hwnd: HWND) {
                 bd,
             )
         };
+        // Zero-latency realtime Spotify clock: read directly from the bridge on every frame.
+        if ui.seek_preview_ms.is_none() {
+            if let Some(m) = media.as_deref() {
+                if let Some((live_ms, live_playing)) = (ui.live_clock)(m) {
+                    display_ms = live_ms;
+                    is_playing = live_playing;
+                }
+            }
+        }
 
         let (settings, source_changed) = {
             let mut sg = ui.settings_shared.lock().unwrap();
@@ -1032,6 +1042,19 @@ where
 
         let _ = RegisterHotKey(hwnd, HOTKEY_CLICK_THROUGH, MOD_CONTROL | MOD_ALT, 'L' as u32);
 
+        // Wake the UI thread immediately whenever Spotify pushes a live clock or lyrics update.
+        {
+            let hwnd_raw = hwnd.0 as isize;
+            services.set_bridge_wake(Box::new(move || {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut std::ffi::c_void),
+                    WM_APP_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }));
+        }
+
         // Worker 1: SMTC Poller (400ms) + media transport executor
         {
             let svc = Arc::clone(&services);
@@ -1270,6 +1293,7 @@ where
 
         let svc_save = Arc::clone(&services);
         let svc_startup = Arc::clone(&services);
+        let svc_clock = Arc::clone(&services);
         let svc_factory = Arc::clone(&services);
 
         SETTINGS_CALLBACKS_FACTORY.with(|f| {
@@ -1299,6 +1323,7 @@ where
                 _apply_startup: Box::new(move |en| {
                     let _ = svc_startup.apply_startup(en);
                 }),
+                live_clock: Box::new(move |m| svc_clock.live_spotify_clock(m)),
                 is_hovered: false,
                 tracking_mouse: false,
                 hovered_action: None,

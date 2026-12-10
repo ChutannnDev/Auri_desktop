@@ -150,20 +150,37 @@ impl<
         }
     }
 
-    /// True when the Spicetify bridge has a fresh playback clock for `media`.
-    pub fn has_fresh_bridge_clock(&self, media: &MediaState) -> bool {
+    /// Registers a wake callback fired immediately when Spotify pushes a new position or lyrics.
+    pub fn set_bridge_wake(&self, cb: Box<dyn Fn() + Send + Sync>) {
+        self.bridge.set_wake_callback(cb);
+    }
+
+    /// Reads Spotify's live bridge clock directly for `media` with zero polling delay.
+    pub fn live_spotify_clock(&self, media: &MediaState) -> Option<(i64, bool)> {
         if !is_spotify(media) {
-            return false;
+            return None;
         }
-        let Some((clock, age_ms)) = self.bridge.clock() else {
-            return false;
-        };
+        let (clock, age_ms) = self.bridge.clock()?;
         let same_track = match_track(
             (&media.title, &media.artist, None),
             (&clock.title, &clock.artist, 0.0),
         )
         .is_some_and(|(name_rank, _)| name_rank == 0);
-        same_track && clock.position_after(age_ms).is_some()
+        if !same_track {
+            return None;
+        }
+        let pos = clock.position_after(age_ms)?;
+        let clamped = if media.duration_ms > 0 {
+            pos.min(media.duration_ms)
+        } else {
+            pos
+        };
+        Some((clamped, clock.is_playing))
+    }
+
+    /// True when the Spicetify bridge has a fresh playback clock for `media`.
+    pub fn has_fresh_bridge_clock(&self, media: &MediaState) -> bool {
+        self.live_spotify_clock(media).is_some()
     }
 
     pub fn control_media(&self, action: MediaAction, source: MediaSource) -> Result<(), String> {
