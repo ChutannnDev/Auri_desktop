@@ -318,12 +318,12 @@ impl LyricsProviderPort for AmllTtmlAdapter {
 }
 
 /// Max time a song waits when no synced lyrics have arrived yet.
-const FETCH_DEADLINE: Duration = Duration::from_millis(3500);
-/// Once any provider returns synced lyrics, wait at most this long for slower siblings
-/// so cross-source ranking works without stalling on a slow/rate-limited provider.
-const SETTLE_AFTER_HIT: Duration = Duration::from_millis(600);
-/// Once 2+ synced providers arrive and one has word timing, settle almost immediately.
-const SETTLE_AFTER_WORD_PAIR: Duration = Duration::from_millis(250);
+const FETCH_DEADLINE: Duration = Duration::from_secs(6);
+/// Once any provider returns synced lyrics, wait up to this long for slower siblings
+/// (AMLL, Kugou, NetEase, QQ Music) so cross-source ranking has all healthy sources.
+const SETTLE_AFTER_HIT: Duration = Duration::from_millis(1500);
+/// Once 2+ synced providers arrive and one has word timing, settle faster.
+const SETTLE_AFTER_WORD_PAIR: Duration = Duration::from_millis(800);
 
 struct Provider {
     port: Arc<dyn LyricsProviderPort>,
