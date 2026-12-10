@@ -3,7 +3,7 @@ use crate::domain::lrc::{
     map_text_to_syllable_curve, parse_lrc, split_background,
 };
 use crate::domain::matching::{
-    clean_media_metadata, drop_other_versions, match_track, rank_lyrics,
+    align_lyrics_to_reference, clean_media_metadata, drop_other_versions, match_track, rank_lyrics,
 };
 use crate::domain::{
     AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
@@ -22,8 +22,9 @@ fn is_spotify(media: &MediaState) -> bool {
 struct SongLyrics {
     /// The best result of each source, most trusted first.
     options: Vec<(LyricsRecord, Vec<LyricLine>)>,
-    /// Options already romanized; built only when shown.
-    built: HashMap<LyricsSource, Arc<TrackLyrics>>,
+    /// Options already romanized; built only when shown. Tuple tracks whether it was aligned
+    /// to Spotify's bridge timestamps.
+    built: HashMap<LyricsSource, (Arc<TrackLyrics>, bool)>,
     /// False when a provider failed or missed the deadline.
     complete: bool,
 }
@@ -167,7 +168,7 @@ impl<
             .ok()
             .and_then(|cache| cache.get(&key).map(|song| song.complete));
         if cached_complete == Some(true) || (cached_complete.is_some() && !song_start) {
-            if let Some(cached) = self.show_cached(&key, choice) {
+            if let Some(cached) = self.show_cached(media, choice) {
                 return Ok(cached);
             }
         }
@@ -183,7 +184,7 @@ impl<
             .fetch_all(&media.title, &media.artist, &media.album, duration_sec);
         let (candidates, complete) = match fetched {
             Ok(fetched) => fetched,
-            Err(e) => return self.show_cached(&key, choice).ok_or(e),
+            Err(e) => return self.show_cached(media, choice).ok_or(e),
         };
         let candidates = drop_other_versions(&media.title, candidates);
         let song = SongLyrics {
@@ -201,30 +202,86 @@ impl<
                 guard.insert(key.clone(), song);
             }
         }
-        Ok(self.show_cached(&key, choice).unwrap_or_default())
+        Ok(self.show_cached(media, choice).unwrap_or_default())
     }
 
     /// `None` when the song has not been fetched yet.
-    fn show_cached(&self, key: &str, choice: Option<LyricsSource>) -> Option<Arc<TrackLyrics>> {
-        let (record, lines) = {
+    fn show_cached(&self, media: &MediaState, choice: Option<LyricsSource>) -> Option<Arc<TrackLyrics>> {
+        let key = media.track_key();
+        let spotify_ref = self
+            .matching_bridge_track(media)
+            .and_then(|t| self.build_bridge_lyrics(t));
+
+        let cached_entry = {
             let cache = self.lyrics_cache.lock().ok()?;
-            let song = cache.get(key)?;
+            let song = cache.get(&key)?;
             let chosen = song.options.iter().find(|(r, _)| Some(r.source) == choice);
             let Some((record, lines)) = chosen.or_else(|| song.options.first()) else {
                 return Some(Arc::default());
             };
-            if let Some(built) = song.built.get(&record.source) {
-                return Some(Arc::clone(built));
+            if let Some((built, aligned)) = song.built.get(&record.source) {
+                if *aligned || spotify_ref.is_none() {
+                    return Some(Arc::clone(built));
+                }
+                Err((record.source, Arc::clone(built)))
+            } else {
+                Ok((record.clone(), lines.clone()))
             }
-            (record.clone(), lines.clone())
         };
-        // Built unlocked: romanizing must not stall the poller.
-        let source = record.source;
-        let built = Arc::new(self.prepare_lyrics(record, lines));
-        if let Some(song) = self.lyrics_cache.lock().ok()?.get_mut(key) {
-            song.built.insert(source, Arc::clone(&built));
+
+        match cached_entry {
+            Err((source, existing)) => {
+                let mut shifted = (*existing).clone();
+                if let Some(ref_lyrics) = spotify_ref.as_deref() {
+                    align_lyrics_to_reference(&mut shifted.lines, &ref_lyrics.lines);
+                }
+                let aligned = Arc::new(shifted);
+                if let Some(song) = self.lyrics_cache.lock().ok()?.get_mut(&key) {
+                    song.built.insert(source, (Arc::clone(&aligned), true));
+                }
+                Some(aligned)
+            }
+            Ok((record, lines)) => {
+                // Built unlocked: romanizing must not stall the poller.
+                let source = record.source;
+                let mut prepared = self.prepare_lyrics(record, lines);
+                let aligned = if let Some(ref_lyrics) = spotify_ref.as_deref() {
+                    align_lyrics_to_reference(&mut prepared.lines, &ref_lyrics.lines);
+                    true
+                } else {
+                    false
+                };
+                let built = Arc::new(prepared);
+                if let Some(song) = self.lyrics_cache.lock().ok()?.get_mut(&key) {
+                    song.built.insert(source, (Arc::clone(&built), aligned));
+                }
+                Some(built)
+            }
         }
-        Some(built)
+    }
+
+    /// Re-aligns an already-built online source if Spotify's bridge lyrics arrived after it.
+    pub fn sync_cached_with_bridge(
+        &self,
+        media: &MediaState,
+        choice: Option<LyricsSource>,
+    ) -> Option<Arc<TrackLyrics>> {
+        let chosen_source = choice?;
+        if chosen_source == LyricsSource::Spotify {
+            return None;
+        }
+        let needs_align = self.lyrics_cache.lock().ok().is_some_and(|cache| {
+            cache.get(&media.track_key()).is_some_and(|song| {
+                song.built
+                    .get(&chosen_source)
+                    .is_some_and(|(_, aligned)| !*aligned)
+            })
+        });
+        if !needs_align {
+            return None;
+        }
+        self.matching_bridge_track(media)?;
+        self.show_cached(media, choice)
     }
 
     /// Every source that has lyrics for this track, in priority order.

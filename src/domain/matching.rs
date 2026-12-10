@@ -433,6 +433,73 @@ pub fn same_timing(a: &[LyricLine], b: &[LyricLine]) -> bool {
     agrees(&line_keys(a), &line_keys(b), SAME_RECORDING_MS)
 }
 
+/// Shifts a line and all of its word/romanized/backing timestamps by `delta_ms`.
+fn shift_line(line: &mut LyricLine, delta_ms: i64) {
+    line.start_ms = (line.start_ms + delta_ms).max(0);
+    if line.end_ms > 0 {
+        line.end_ms = (line.end_ms + delta_ms).max(line.start_ms);
+    }
+    for w in &mut line.words {
+        w.start_ms = (w.start_ms + delta_ms).max(0);
+        w.end_ms = (w.end_ms + delta_ms).max(w.start_ms);
+    }
+    for w in &mut line.romanized_words {
+        w.start_ms = (w.start_ms + delta_ms).max(0);
+        w.end_ms = (w.end_ms + delta_ms).max(w.start_ms);
+    }
+    if let Some(bg) = line.background.as_deref_mut() {
+        shift_line(bg, delta_ms);
+    }
+}
+
+/// Aligns `lines` (including word/syllable timings) to a trusted `reference` (e.g. Spotify's
+/// own synced lyrics) by applying the median timestamp offset across matched lines.
+/// Returns the shift applied in milliseconds, or `0` if no consistent offset was found.
+pub fn align_lyrics_to_reference(lines: &mut [LyricLine], reference: &[LyricLine]) -> i64 {
+    const MAX_SHIFT_MS: i64 = 15_000;
+    const MIN_SHIFT_MS: i64 = 40;
+    const CONSISTENCY_MS: i64 = 1_500;
+
+    let src = line_keys(lines);
+    let ref_keys = line_keys(reference);
+    if src.len() < 3 || ref_keys.len() < 3 {
+        return 0;
+    }
+
+    let mut deltas = Vec::new();
+    for (key, src_start) in &src {
+        let nearest = ref_keys
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, ref_start)| ref_start - src_start)
+            .min_by_key(|d| d.abs());
+        if let Some(delta) = nearest {
+            if delta.abs() <= MAX_SHIFT_MS {
+                deltas.push(delta);
+            }
+        }
+    }
+
+    if deltas.len() < 3 {
+        return 0;
+    }
+    deltas.sort_unstable();
+    let median = deltas[deltas.len() / 2];
+
+    let consistent = deltas
+        .iter()
+        .filter(|&&d| (d - median).abs() <= CONSISTENCY_MS)
+        .count();
+    if consistent * 2 <= deltas.len() || median.abs() < MIN_SHIFT_MS {
+        return 0;
+    }
+
+    for line in lines.iter_mut() {
+        shift_line(line, median);
+    }
+    median
+}
+
 /// More opening lines than this missing is a skipped intro, not a different line split.
 const INTRO_EXTRA_LINES: usize = 3;
 
@@ -946,5 +1013,46 @@ mod tests {
         assert!(match_track(target, ("月虹ミッドナイト", "Linmu, 9Lana", 167.9)).is_some());
         assert!(match_track(target, ("midnaight moon", "Linmu", 240.0)).is_none());
         assert!(match_track(target, ("Other", "Someone", 168.0)).is_none());
+    }
+
+    #[test]
+    fn aligns_word_synced_lyrics_to_spotify_reference_timing() {
+        let mut online = parse_word_lyrics(
+            "[10000,3000](10000,1000,0)Hello (11000,2000,0)world\n\
+             [15000,3000](15000,1500,0)Second (16500,1500,0)line\n\
+             [20000,3000](20000,1000,0)Third (21000,2000,0)line",
+            &[],
+        );
+        // Spotify's master starts 1200ms later than the online provider.
+        let spotify = parse_lrc(
+            "[00:11.20]Hello world\n\
+             [00:16.20]Second line\n\
+             [00:21.20]Third line",
+        );
+
+        let shift = align_lyrics_to_reference(&mut online, &spotify);
+        assert_eq!(shift, 1200);
+        assert_eq!(online[0].start_ms, 11_200);
+        assert_eq!(online[0].words[0].start_ms, 11_200);
+        assert_eq!(online[0].words[0].end_ms, 12_200);
+        assert_eq!(online[0].words[1].start_ms, 12_200);
+        assert_eq!(online[2].start_ms, 21_200);
+    }
+
+    #[test]
+    fn does_not_align_when_songs_do_not_match() {
+        let mut online = parse_lrc(
+            "[00:10.00]Completely different\n\
+             [00:15.00]Lyrics here\n\
+             [00:20.00]Nothing matches",
+        );
+        let spotify = parse_lrc(
+            "[00:12.00]Hello world\n\
+             [00:17.00]Second line\n\
+             [00:22.00]Third line",
+        );
+
+        assert_eq!(align_lyrics_to_reference(&mut online, &spotify), 0);
+        assert_eq!(online[0].start_ms, 10_000);
     }
 }

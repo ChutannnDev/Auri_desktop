@@ -1,8 +1,8 @@
-// Spicetify extension: sends Spotify's own synced lyrics and playback position to Spotybuds.
+// Spicetify extension: sends Spotify's own synced lyrics and exact playback clock to Auri.
 // Nothing leaves this computer: the only recipient is the local app.
-(function spotybuds() {
+(function auriBridge() {
   if (!window.Spicetify?.Player?.addEventListener || !Spicetify.CosmosAsync) {
-    setTimeout(spotybuds, 300);
+    setTimeout(auriBridge, 300);
     return;
   }
 
@@ -10,21 +10,44 @@
   const BRIDGE = "http://127.0.0.1:47921";
   let loadedUri = null;
   let payload = null;
+  let lastSentPos = 0;
+  let lastSentAt = 0;
+  let lastSentPlaying = false;
 
-  // Fails quietly while Spotybuds is not running.
+  // Fails quietly while Auri is not running.
   const post = (path, body) => fetch(BRIDGE + path, { method: "POST", body }).catch(() => {});
   const send = () => payload && post("/lyrics", payload);
 
-  // Spotify's own clock, which Windows only reports every few seconds.
+  // Spotify's own clock, which Windows SMTC only reports every few seconds.
   const sendPosition = () => {
     const item = Spicetify.Player.data?.item;
     if (!item?.metadata) return;
+    const pos = Math.round(Spicetify.Player.getProgress());
+    const playing = Spicetify.Player.isPlaying();
+    lastSentPos = pos;
+    lastSentAt = Date.now();
+    lastSentPlaying = playing;
     post("/position", JSON.stringify({
       title: item.metadata.title,
       artist: item.metadata.artist_name,
-      positionMs: Math.round(Spicetify.Player.getProgress()),
-      isPlaying: Spicetify.Player.isPlaying(),
+      positionMs: pos,
+      isPlaying: playing,
     }));
+  };
+
+  // Detect seek jumps immediately and keep drift tightly clamped during playback.
+  const onProgress = () => {
+    const item = Spicetify.Player.data?.item;
+    if (!item?.metadata) return;
+    const now = Date.now();
+    const elapsed = now - lastSentAt;
+    const pos = Math.round(Spicetify.Player.getProgress());
+    const playing = Spicetify.Player.isPlaying();
+    const expected = lastSentPlaying ? lastSentPos + elapsed : lastSentPos;
+    const jumped = Math.abs(pos - expected) > 250;
+    if (jumped || playing !== lastSentPlaying || elapsed >= 450) {
+      sendPosition();
+    }
   };
 
   const stamp = (ms) => {
@@ -34,6 +57,7 @@
   };
 
   async function load() {
+    sendPosition();
     const item = Spicetify.Player.data?.item;
     loadedUri = item?.uri ?? null;
     payload = null;
@@ -63,9 +87,10 @@
   }
 
   Spicetify.Player.addEventListener("songchange", load);
-  // Re-sent so that Spotybuds started mid-song still gets it.
-  setInterval(() => (Spicetify.Player.data?.item?.uri === loadedUri ? send() : load()), 3000);
   Spicetify.Player.addEventListener("onplaypause", sendPosition);
-  setInterval(sendPosition, 1000);
+  Spicetify.Player.addEventListener("onprogress", onProgress);
+  // Re-sent so that Auri started mid-song still gets it.
+  setInterval(() => (Spicetify.Player.data?.item?.uri === loadedUri ? send() : load()), 3000);
+  setInterval(sendPosition, 500);
   load();
 })();

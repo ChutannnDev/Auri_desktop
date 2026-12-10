@@ -1056,6 +1056,9 @@ where
                         let bridge = media_opt
                             .as_ref()
                             .and_then(|m| svc.bridge_lyrics(m, choice));
+                        let synced_online = media_opt
+                            .as_ref()
+                            .and_then(|m| svc.sync_cached_with_bridge(m, choice));
                         let sources = media_opt
                             .as_ref()
                             .map(|m| svc.lyrics_sources(m))
@@ -1065,6 +1068,11 @@ where
                             let mut guard = st.lock().unwrap();
                             if guard.lyrics_sources != sources {
                                 guard.lyrics_sources = sources;
+                                wake = true;
+                            }
+                            if let Some(aligned) = synced_online {
+                                guard.lyrics = aligned;
+                                guard.dirty = true;
                                 wake = true;
                             }
                             if guard.bridge_lyrics.as_ref().map(Arc::as_ptr)
