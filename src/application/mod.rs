@@ -3,7 +3,8 @@ use crate::domain::lrc::{
     map_text_to_syllable_curve, parse_lrc, split_background,
 };
 use crate::domain::matching::{
-    align_lyrics_to_reference, clean_media_metadata, drop_other_versions, match_track, rank_lyrics,
+    align_lyrics_to_reference, clean_media_metadata, drop_other_versions, has_missing_intro,
+    match_track, rank_lyrics, same_timing,
 };
 use crate::domain::{
     AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
@@ -149,6 +150,22 @@ impl<
         }
     }
 
+    /// True when the Spicetify bridge has a fresh playback clock for `media`.
+    pub fn has_fresh_bridge_clock(&self, media: &MediaState) -> bool {
+        if !is_spotify(media) {
+            return false;
+        }
+        let Some((clock, age_ms)) = self.bridge.clock() else {
+            return false;
+        };
+        let same_track = match_track(
+            (&media.title, &media.artist, None),
+            (&clock.title, &clock.artist, 0.0),
+        )
+        .is_some_and(|(name_rank, _)| name_rank == 0);
+        same_track && clock.position_after(age_ms).is_some()
+    }
+
     pub fn control_media(&self, action: MediaAction, source: MediaSource) -> Result<(), String> {
         self.media.send_control(action, source)
     }
@@ -266,15 +283,18 @@ impl<
         media: &MediaState,
         choice: Option<LyricsSource>,
     ) -> Option<Arc<TrackLyrics>> {
-        let chosen_source = choice?;
-        if chosen_source == LyricsSource::Spotify {
+        if choice == Some(LyricsSource::Spotify) {
             return None;
         }
         let needs_align = self.lyrics_cache.lock().ok().is_some_and(|cache| {
             cache.get(&media.track_key()).is_some_and(|song| {
-                song.built
-                    .get(&chosen_source)
-                    .is_some_and(|(_, aligned)| !*aligned)
+                let target_source = choice
+                    .and_then(|c| song.options.iter().find(|(r, _)| r.source == c))
+                    .or_else(|| song.options.first())
+                    .map(|(r, _)| r.source);
+                target_source.is_some_and(|src| {
+                    song.built.get(&src).is_some_and(|(_, aligned)| !*aligned)
+                })
             })
         });
         if !needs_align {
@@ -298,8 +318,12 @@ impl<
         sources
     }
 
-    /// Lyrics Spotify pushed for this track. Prioritized above all online sources
-    /// unless the user explicitly selected a specific online source for this song.
+    /// Lyrics Spotify pushed for this track.
+    /// - Explicit `Spotify` choice always uses Spotify's bridge lyrics.
+    /// - Explicit online choice uses that online source (aligned to Spotify's timestamps).
+    /// - In `Auto` mode, prefers a matching online source when it has real word/syllable timing
+    ///   or includes intro lyrics that Spotify skipped (aligned to Spotify's exact timing);
+    ///   otherwise uses Spotify's bridge lyrics.
     pub fn bridge_lyrics(
         &self,
         media: &MediaState,
@@ -307,17 +331,25 @@ impl<
     ) -> Option<Arc<TrackLyrics>> {
         let track = self.matching_bridge_track(media)?;
         let built = self.build_bridge_lyrics(track)?;
-        if choice.is_none() || choice == Some(LyricsSource::Spotify) {
+        if choice == Some(LyricsSource::Spotify) {
             return Some(built);
         }
 
         let key = media.track_key();
-        let use_chosen_online = self.lyrics_cache.lock().ok().is_some_and(|cache| {
-            cache.get(&key).is_some_and(|song| {
-                song.options.iter().any(|(r, _)| Some(r.source) == choice)
+        let prefer_online = self.lyrics_cache.lock().ok().is_some_and(|cache| {
+            cache.get(&key).is_some_and(|song| match choice {
+                Some(wanted) => song.options.iter().any(|(r, _)| r.source == wanted),
+                None => song.options.first().is_some_and(|(_, raw_lines)| {
+                    let word_timed = raw_lines.iter().any(|l| !l.words.is_empty());
+                    let mut aligned = raw_lines.clone();
+                    align_lyrics_to_reference(&mut aligned, &built.lines);
+                    let matches_spotify = same_timing(&aligned, &built.lines);
+                    let fixes_intro = has_missing_intro(&aligned, &built.lines);
+                    matches_spotify && (word_timed || fixes_intro)
+                }),
             })
         });
-        (!use_chosen_online).then_some(built)
+        (!prefer_online).then_some(built)
     }
 
     fn matching_bridge_track(&self, media: &MediaState) -> Option<Arc<BridgeTrack>> {
@@ -598,7 +630,7 @@ mod tests {
                 }])
             }
         }
-        for stamp in ["00:01.20", "00:09.00"] {
+        for (stamp, expect_online_in_auto) in [("00:01.20", true), ("00:09.00", false)] {
             let services = AppServices::new(
                 DummyMedia,
                 WordTimed,
@@ -626,10 +658,11 @@ mod tests {
             };
             assert!(services.bridge_lyrics(&media, None).is_some());
             services.load_track_lyrics(&media, None, true).unwrap();
-            // Auto mode always prioritizes Spotify bridge over online sources.
-            assert!(services.bridge_lyrics(&media, None).is_some());
+            // Auto mode uses word-synced online lyrics when they match Spotify's timing;
+            // otherwise falls back to Spotify's own bridge lyrics.
+            assert_eq!(services.bridge_lyrics(&media, None).is_none(), expect_online_in_auto);
 
-            // Spotify is listed first; explicit user choice still overrides.
+            // Spotify is listed first; explicit user choice always overrides.
             use LyricsSource::{Lrclib, Spotify};
             assert_eq!(services.lyrics_sources(&media), vec![Spotify, Lrclib]);
             assert!(services.bridge_lyrics(&media, Some(Lrclib)).is_none());

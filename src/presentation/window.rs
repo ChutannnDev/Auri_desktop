@@ -1053,6 +1053,9 @@ where
                         let choice = media_opt.as_ref().and_then(|m| {
                             st.lock().unwrap().lyrics_choices.get(&m.track_key()).copied()
                         });
+                        let bridge_clock_active = media_opt
+                            .as_ref()
+                            .is_some_and(|m| svc.has_fresh_bridge_clock(m));
                         let bridge = media_opt
                             .as_ref()
                             .and_then(|m| svc.bridge_lyrics(m, choice));
@@ -1118,14 +1121,18 @@ where
                                         .map(|pm| pm.is_playing != m_arc.is_playing)
                                         .unwrap_or(true);
 
-                                    if guard.track_key != key || playing_changed || drift > 700 {
+                                    let snap_ms = if bridge_clock_active { 150 } else { 700 };
+                                    let deadband_ms = if bridge_clock_active { 15 } else { 60 };
+                                    let gain_div = if bridge_clock_active { 2 } else { 4 };
+
+                                    if guard.track_key != key || playing_changed || drift > snap_ms {
                                         guard.anchor_ms = m_arc.position_ms;
                                         guard.anchor_instant = now;
                                         guard.dirty = true;
-                                    } else if drift > 60 && m_arc.is_playing {
-                                        // Smoothly converge small SMTC clock drift without jumping
+                                    } else if drift > deadband_ms && m_arc.is_playing {
+                                        // Converge clock drift smoothly without jumping
                                         let delta = m_arc.position_ms - estimated;
-                                        guard.anchor_ms = estimated + delta / 4;
+                                        guard.anchor_ms = estimated + delta / gain_div;
                                         guard.anchor_instant = now;
                                     }
 
@@ -1187,10 +1194,19 @@ where
                         }
                     }
 
-                    let poll_ms = if st.lock().unwrap().media.is_none() {
-                        1200
-                    } else {
-                        400
+                    let poll_ms = {
+                        let g = st.lock().unwrap();
+                        if g.media.is_none() {
+                            1200
+                        } else if g
+                            .media
+                            .as_deref()
+                            .is_some_and(|m| m.is_playing && svc.has_fresh_bridge_clock(m))
+                        {
+                            150
+                        } else {
+                            400
+                        }
                     };
                     if let Ok(first) = control_rx.recv_timeout(Duration::from_millis(poll_ms)) {
                         let source = st.lock().unwrap().media_source;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub const OFFSET_MIN_MS: i64 = -3000;
 pub const OFFSET_MAX_MS: i64 = 3000;
-pub const OFFSET_STEP_MS: i64 = 200;
+pub const OFFSET_STEP_MS: i64 = 50;
 
 pub const SONG_OFFSET_MIN_MS: i64 = -5000;
 pub const SONG_OFFSET_MAX_MS: i64 = 5000;
