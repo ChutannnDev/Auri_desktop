@@ -10,6 +10,7 @@
   const BRIDGE = "http://127.0.0.1:47921";
   let loadedUri = null;
   let payload = null;
+  let hasSpicyForUri = null;
   let lastSentPos = 0;
   let lastSentAt = 0;
   let lastSentPlaying = false;
@@ -84,6 +85,106 @@
     return prefix + line.words;
   };
 
+  // Recursively locate a Spicy Lyrics payload (Syllable or Line) in single or batched responses.
+  const findSpicyData = (obj, depth = 0) => {
+    if (!obj || typeof obj !== "object" || depth > 5) return null;
+    if ((obj.Type === "Syllable" || obj.Type === "Line") && Array.isArray(obj.Content)) {
+      return obj;
+    }
+    if (Array.isArray(obj)) {
+      for (const el of obj) {
+        const hit = findSpicyData(el, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    for (const key of Object.keys(obj)) {
+      const hit = findSpicyData(obj[key], depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  // Convert Spicy Lyrics syllable JSON into YRC format so Auri preserves exact syllable start & end.
+  const convertSpicy = (data) => {
+    if (!data || !Array.isArray(data.Content)) return null;
+    if (data.Type === "Syllable") {
+      const out = [];
+      for (const item of data.Content) {
+        const lead = item?.Lead;
+        if (!lead || !Array.isArray(lead.Syllables) || lead.Syllables.length === 0) continue;
+        const syls = lead.Syllables;
+        const lineStart = Math.max(
+          0,
+          Math.round((Number(lead.StartTime) || Number(syls[0].StartTime) || 0) * 1000)
+        );
+        const last = syls[syls.length - 1];
+        const lineEnd = Math.max(
+          lineStart + 100,
+          Math.round((Number(lead.EndTime) || Number(last.EndTime) || 0) * 1000)
+        );
+        let lineStr = `[${lineStart},${lineEnd - lineStart}]`;
+        for (const s of syls) {
+          const st = Math.max(0, Math.round((Number(s.StartTime) || 0) * 1000));
+          const en = Math.max(st + 20, Math.round((Number(s.EndTime) || 0) * 1000));
+          const txt = String(s.Text ?? "") + (s.IsPartOfWord ? "" : " ");
+          if (txt) lineStr += `(${st},${en - st},0)${txt}`;
+        }
+        out.push(lineStr);
+      }
+      return out.length > 0 ? { wordLyrics: out.join("\n") } : null;
+    }
+    if (data.Type === "Line") {
+      const out = [];
+      for (const item of data.Content) {
+        if (typeof item?.Text !== "string") continue;
+        const st = Math.max(0, Math.round((Number(item.StartTime) || 0) * 1000));
+        out.push(stamp(st) + item.Text);
+      }
+      return out.length > 0 ? { syncedLyrics: out.join("\n") } : null;
+    }
+    return null;
+  };
+
+  // Non-invasive pass-through observer for Spicy Lyrics API responses inside Spotify.
+  if (!window.__auriFetchWrapped && typeof window.fetch === "function") {
+    window.__auriFetchWrapped = true;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (...args) {
+      const resPromise = origFetch(...args);
+      try {
+        const url = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
+        if (url.toLowerCase().includes("spicylyrics")) {
+          resPromise
+            .then((res) => {
+              if (!res || !res.ok) return;
+              res
+                .clone()
+                .json()
+                .then((json) => {
+                  const spicy = findSpicyData(json);
+                  const converted = convertSpicy(spicy);
+                  const item = Spicetify.Player.data?.item;
+                  if (!converted || !item?.metadata) return;
+                  loadedUri = item.uri ?? loadedUri;
+                  hasSpicyForUri = item.uri ?? null;
+                  payload = JSON.stringify({
+                    title: item.metadata.title,
+                    artist: item.metadata.artist_name,
+                    duration: Number(item.metadata.duration) / 1000,
+                    ...converted,
+                  });
+                  send();
+                })
+                .catch(() => {});
+            })
+            .catch(() => {});
+        }
+      } catch {}
+      return resPromise;
+    };
+  }
+
   async function load() {
     try {
       sendPosition();
@@ -105,6 +206,7 @@
       const lines = body?.lyrics?.lines;
       if (
         item.uri !== loadedUri ||
+        hasSpicyForUri === item.uri ||
         !Array.isArray(lines) ||
         lines.length === 0 ||
         (syncType !== "LINE_SYNCED" && syncType !== "SYLLABLE_SYNCED")

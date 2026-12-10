@@ -1,6 +1,6 @@
 use crate::domain::lrc::{
     detect_line_language, detect_song_language, estimate_word_timing, is_latin_romanization,
-    map_text_to_syllable_curve, parse_lrc, split_background,
+    map_text_to_syllable_curve, parse_lrc, parse_word_lyrics, split_background,
 };
 use crate::domain::matching::{
     align_lyrics_to_reference, clean_media_metadata, drop_other_versions, has_missing_intro,
@@ -437,7 +437,14 @@ impl<
                 return Some(Arc::clone(built));
             }
         }
-        let lines = parse_lrc(track.record.synced_lyrics.as_deref()?);
+        let lines = track
+            .record
+            .word_lyrics
+            .as_deref()
+            .map(|w| parse_word_lyrics(w, &[]))
+            .filter(|v| !v.is_empty())
+            .or_else(|| track.record.synced_lyrics.as_deref().map(parse_lrc))
+            .unwrap_or_default();
         if lines.is_empty() {
             return None;
         }

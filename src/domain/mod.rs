@@ -352,8 +352,8 @@ pub struct LyricsRecord {
     pub synced_lyrics: Option<String>,
     #[serde(default)]
     pub ttml_lyrics: Option<String>,
-    /// Word-timed NetEase YRC or Kugou KRC text.
-    #[serde(skip)]
+    /// Word-timed NetEase YRC, Kugou KRC, or Spicy Lyrics bridge text.
+    #[serde(default)]
     pub word_lyrics: Option<String>,
     /// Provider romanization for `word_lyrics`: per timed line, per syllable.
     #[serde(skip)]
