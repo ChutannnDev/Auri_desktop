@@ -1460,7 +1460,11 @@ impl SettingsWinController {
                     .collect(),
                     DropdownId::KaraokeEffect => [
                         KaraokeEffect::Glow,
+                        KaraokeEffect::Bounce,
                         KaraokeEffect::Sweep,
+                        KaraokeEffect::Highlight,
+                        KaraokeEffect::LineGlow,
+                        KaraokeEffect::LinePulse,
                         KaraokeEffect::Fade,
                     ]
                     .into_iter()

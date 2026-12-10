@@ -690,8 +690,47 @@ impl IslandRenderer {
                 y: rect.top,
             };
 
-            // Nothing to sweep (no timed words): light the whole line.
-            if effect == KaraokeEffect::Fade || words.is_empty() {
+            let draw_halo = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32| {
+                if glow_alpha > 0.01 {
+                    let glow_col = rgba(lit_color.r, lit_color.g, lit_color.b, glow_alpha);
+                    let d = 1.1 * scale;
+                    for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
+                        this.dc_rt.DrawTextLayout(
+                            D2D_POINT_2F {
+                                x: pt.x + dx,
+                                y: pt.y + dy,
+                            },
+                            layout,
+                            this.set_brush(glow_col),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+            };
+
+            // Line-level effects (or lines without timed words): light the whole line.
+            if matches!(
+                effect,
+                KaraokeEffect::Fade | KaraokeEffect::LineGlow | KaraokeEffect::LinePulse
+            ) || words.is_empty()
+            {
+                let line_glow = match effect {
+                    KaraokeEffect::LineGlow => 0.20,
+                    KaraokeEffect::LinePulse => {
+                        let frac = match (words.first(), words.last()) {
+                            (Some(first), Some(last)) if last.end_ms > first.start_ms => {
+                                ((effective_ms - first.start_ms) as f32
+                                    / (last.end_ms - first.start_ms) as f32)
+                                    .clamp(0.0, 1.0)
+                            }
+                            _ => 0.5,
+                        };
+                        0.08 + 0.24 * (frac * std::f32::consts::PI).sin()
+                    }
+                    KaraokeEffect::Glow | KaraokeEffect::Bounce if words.is_empty() => 0.16,
+                    _ => 0.0,
+                };
+                draw_halo(self, origin, line_glow);
                 self.dc_rt.DrawTextLayout(
                     origin,
                     layout,
@@ -708,25 +747,17 @@ impl IslandRenderer {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
 
+            let has_word_glow = matches!(
+                effect,
+                KaraokeEffect::Glow | KaraokeEffect::Bounce | KaraokeEffect::Highlight
+            );
             let draw_lit = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, lift_px: f32| {
                 let draw_pt = D2D_POINT_2F {
                     x: pt.x,
                     y: pt.y - lift_px,
                 };
-                if effect == KaraokeEffect::Glow && glow_alpha > 0.01 {
-                    let glow_col = rgba(lit_color.r, lit_color.g, lit_color.b, glow_alpha);
-                    let d = 1.1 * scale;
-                    for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
-                        this.dc_rt.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: draw_pt.x + dx,
-                                y: draw_pt.y + dy,
-                            },
-                            layout,
-                            this.set_brush(glow_col),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
+                if has_word_glow {
+                    draw_halo(this, draw_pt, glow_alpha);
                 }
                 this.dc_rt.DrawTextLayout(
                     draw_pt,
@@ -740,14 +771,14 @@ impl IslandRenderer {
                 let frac = raw_frac.clamp(0.0, 1.0);
                 // Linear fill: the lit edge sits exactly where the singer is, never ahead or behind
                 let eased = frac;
-                // Spicy Lyrics emphasis: notes held 1s..2s ramp up to a stronger lift and glow.
+                // Emphasis: notes held 1s..2s ramp up to a stronger glow (and lift in Bounce mode).
                 let held_ms = words
                     .iter()
                     .find(|w| w.utf16_start == u16_start)
                     .map_or(0, |w| w.end_ms - w.start_ms);
                 let emphasis = ((held_ms - 1000) as f32 / 1000.0).clamp(0.0, 1.0);
-                // Apple Music / Spicy Lyrics per-word bell-curve pop
-                let word_lift = if effect == KaraokeEffect::Glow {
+                // Only Bounce lifts the active word; Glow stays completely steady.
+                let word_lift = if effect == KaraokeEffect::Bounce {
                     (2.2 + 1.4 * emphasis) * scale * (frac * std::f32::consts::PI).sin()
                 } else {
                     0.0
@@ -792,11 +823,12 @@ impl IslandRenderer {
                     }
 
                     let word_left = (rect.left + x0).clamp(rect.left, rect.right);
-                    let line_right = if (m1.top - m0.top).abs() < 2.0 {
-                        rect.left + x0 + (x1 - x0) * eased
+                    let word_right = if (m1.top - m0.top).abs() < 2.0 {
+                        (rect.left + x1).clamp(word_left, rect.right)
                     } else {
-                        rect.left + x0 + m0.width * eased
+                        (rect.left + x0 + m0.width).clamp(word_left, rect.right)
                     };
+                    let line_right = word_left + (word_right - word_left) * eased;
 
                     // 1. Already-sung words on the current line (settled, crisp)
                     if word_left > rect.left + 0.5 {
@@ -812,18 +844,48 @@ impl IslandRenderer {
                         self.dc_rt.PopAxisAlignedClip();
                     }
 
-                    // 2. Currently singing word (bell-curve spring lift + soft luminous halo)
-                    if line_right > word_left {
+                    // 2. Currently singing word
+                    let active_right = if effect == KaraokeEffect::Highlight {
+                        word_right
+                    } else {
+                        line_right
+                    };
+                    if active_right > word_left {
                         let active_clip = D2D_RECT_F {
                             left: word_left,
                             top: (rect.top + m0.top - 4.0 * scale).max(rect.top - 4.0 * scale),
-                            right: line_right.min(rect.right),
+                            right: active_right.min(rect.right),
                             bottom: (rect.top + m0.top + m0.height + 2.0).min(clip_bottom),
                         };
                         self.dc_rt
                             .PushAxisAlignedClip(&active_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        draw_lit(self, origin, 0.18 + 0.16 * emphasis, word_lift);
+                        let active_glow = if effect == KaraokeEffect::Highlight {
+                            0.14
+                        } else {
+                            0.18 + 0.16 * emphasis
+                        };
+                        draw_lit(self, origin, active_glow, word_lift);
                         self.dc_rt.PopAxisAlignedClip();
+
+                        // Highlight mode adds a clean animated underline bar under the active word.
+                        if effect == KaraokeEffect::Highlight && line_right > word_left + 1.0 {
+                            let bar_y = (rect.top + m0.top + m0.height - 1.0 * scale)
+                                .min(clip_bottom - 2.0 * scale);
+                            let bar = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: word_left,
+                                    top: bar_y,
+                                    right: line_right.min(rect.right),
+                                    bottom: bar_y + 1.8 * scale,
+                                },
+                                radiusX: 0.9 * scale,
+                                radiusY: 0.9 * scale,
+                            };
+                            self.dc_rt.FillRoundedRectangle(
+                                &bar,
+                                self.set_brush(rgba(lit_color.r, lit_color.g, lit_color.b, 0.78)),
+                            );
+                        }
                     }
                 }
             }

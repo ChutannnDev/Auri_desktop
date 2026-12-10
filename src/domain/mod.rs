@@ -183,15 +183,23 @@ impl BgEffect {
 pub enum KaraokeEffect {
     #[default]
     Glow,
+    Bounce,
     Sweep,
+    Highlight,
+    LineGlow,
+    LinePulse,
     Fade,
 }
 
 impl KaraokeEffect {
     pub fn cycle(self) -> Self {
         match self {
-            Self::Glow => Self::Sweep,
-            Self::Sweep => Self::Fade,
+            Self::Glow => Self::Bounce,
+            Self::Bounce => Self::Sweep,
+            Self::Sweep => Self::Highlight,
+            Self::Highlight => Self::LineGlow,
+            Self::LineGlow => Self::LinePulse,
+            Self::LinePulse => Self::Fade,
             Self::Fade => Self::Glow,
         }
     }
@@ -199,8 +207,12 @@ impl KaraokeEffect {
     pub fn label(self) -> &'static str {
         match self {
             Self::Glow => "Glow",
+            Self::Bounce => "Bounce",
             Self::Sweep => "Sweep",
-            Self::Fade => "Fade",
+            Self::Highlight => "Highlight",
+            Self::LineGlow => "Line Glow",
+            Self::LinePulse => "Line Pulse",
+            Self::Fade => "Line Fade",
         }
     }
 }
