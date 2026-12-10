@@ -696,12 +696,12 @@ impl IslandRenderer {
                 y: rect.top,
             };
 
-            let draw_halo = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, radius_px: f32, wide: bool| {
+            let draw_halo = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32| {
                 let a = glow_alpha * enter;
                 if a <= 0.01 {
                     return;
                 }
-                let d = radius_px * scale;
+                let d = 1.1 * scale;
                 let inner_col = rgba(lit_color.r, lit_color.g, lit_color.b, a);
                 for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
                     this.dc_rt.DrawTextLayout(
@@ -714,66 +714,112 @@ impl IslandRenderer {
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
-                if wide {
-                    let d2 = radius_px * 2.1 * scale;
-                    let diag = d2 * 0.707;
-                    let outer_col = rgba(lit_color.r, lit_color.g, lit_color.b, a * 0.48);
-                    for (dx, dy) in [
-                        (-d2, 0.0),
-                        (d2, 0.0),
-                        (0.0, -d2),
-                        (0.0, d2),
-                        (-diag, -diag),
-                        (diag, -diag),
-                        (-diag, diag),
-                        (diag, diag),
-                    ] {
-                        this.dc_rt.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: pt.x + dx,
-                                y: pt.y + dy,
-                            },
-                            layout,
-                            this.set_brush(outer_col),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
+            };
+
+            let _ = anim_time_sec;
+            let line_frac = match (words.first(), words.last()) {
+                (Some(first), Some(last)) if last.end_ms > first.start_ms => {
+                    ((effective_ms - first.start_ms) as f32
+                        / (last.end_ms - first.start_ms) as f32)
+                        .clamp(0.0, 1.0)
                 }
+                _ => 1.0,
             };
 
             // Line-level effects (or lines without timed words): light the whole line.
             if matches!(
                 effect,
-                KaraokeEffect::Fade | KaraokeEffect::LineGlow | KaraokeEffect::LinePulse
+                KaraokeEffect::Fade | KaraokeEffect::LineSweep | KaraokeEffect::LineFocus
             ) || words.is_empty()
             {
                 match effect {
-                    KaraokeEffect::LineGlow => {
-                        // Steady, rich dual-ring luminous halo across the entire line.
-                        draw_halo(self, origin, 0.34, 1.35, true);
+                    KaraokeEffect::LineSweep if !words.is_empty() => {
+                        // Crisp continuous left-to-right progress sweep across the whole line.
                         self.dc_rt.DrawTextLayout(
                             origin,
                             layout,
-                            self.set_brush(lit_color),
+                            self.set_brush(dim_color),
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         );
+                        let mut metrics = DWRITE_TEXT_METRICS::default();
+                        let (lit_left, lit_width) = if layout.GetMetrics(&mut metrics).is_ok() {
+                            (rect.left + metrics.left, metrics.widthIncludingTrailingWhitespace)
+                        } else {
+                            (rect.left, rect.right - rect.left)
+                        };
+                        let sweep_right = (lit_left + lit_width * line_frac).min(rect.right);
+                        if sweep_right > lit_left + 0.5 {
+                            let clip = D2D_RECT_F {
+                                left: rect.left,
+                                top: rect.top,
+                                right: sweep_right,
+                                bottom: rect.bottom,
+                            };
+                            self.dc_rt
+                                .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            self.dc_rt.DrawTextLayout(
+                                origin,
+                                layout,
+                                self.set_brush(lit_color),
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                            self.dc_rt.PopAxisAlignedClip();
+                        }
                     }
-                    KaraokeEffect::LinePulse => {
-                        // Clearly breathing opacity + rhythmic expanding halo.
-                        let wave = 0.5 + 0.5 * (anim_time_sec * 3.8).sin();
-                        let text_alpha = lit_color.a * (0.58 + 0.42 * wave);
-                        let glow_alpha = 0.04 + 0.40 * wave;
-                        let radius = 0.9 + 1.0 * wave;
-                        draw_halo(self, origin, glow_alpha, radius, true);
-                        self.dc_rt.DrawTextLayout(
-                            origin,
-                            layout,
-                            self.set_brush(rgba(lit_color.r, lit_color.g, lit_color.b, text_alpha)),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
-                    KaraokeEffect::Glow | KaraokeEffect::Bounce if words.is_empty() => {
-                        draw_halo(self, origin, 0.24, 1.2, true);
+                    KaraokeEffect::LineFocus => {
+                        // Sleek subtle frosted pill backdrop + crisp bottom progress hairline.
+                        let mut metrics = DWRITE_TEXT_METRICS::default();
+                        if layout.GetMetrics(&mut metrics).is_ok() && metrics.width > 2.0 {
+                            let pad_x = 7.0 * scale;
+                            let pad_y = 2.0 * scale;
+                            let bx0 = (rect.left + metrics.left - pad_x).max(rect.left);
+                            let bx1 = (rect.left + metrics.left + metrics.width + pad_x).min(rect.right);
+                            let by0 = (rect.top + metrics.top - pad_y).max(rect.top);
+                            let by1 = (rect.top + metrics.top + metrics.height + pad_y).min(rect.bottom);
+                            if bx1 > bx0 + 4.0 && by1 > by0 + 4.0 {
+                                let bg = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: bx0,
+                                        top: by0,
+                                        right: bx1,
+                                        bottom: by1,
+                                    },
+                                    radiusX: 6.0 * scale,
+                                    radiusY: 6.0 * scale,
+                                };
+                                self.dc_rt.FillRoundedRectangle(
+                                    &bg,
+                                    self.set_brush(rgba(
+                                        lit_color.r,
+                                        lit_color.g,
+                                        lit_color.b,
+                                        0.10 * enter,
+                                    )),
+                                );
+                                let bar_r = bx0 + (bx1 - bx0) * line_frac;
+                                if bar_r > bx0 + 2.0 {
+                                    let bar = D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: bx0 + 4.0 * scale,
+                                            top: by1 - 1.6 * scale,
+                                            right: (bar_r - 4.0 * scale).max(bx0 + 4.0 * scale),
+                                            bottom: by1,
+                                        },
+                                        radiusX: 0.8 * scale,
+                                        radiusY: 0.8 * scale,
+                                    };
+                                    self.dc_rt.FillRoundedRectangle(
+                                        &bar,
+                                        self.set_brush(rgba(
+                                            lit_color.r,
+                                            lit_color.g,
+                                            lit_color.b,
+                                            0.55 * enter,
+                                        )),
+                                    );
+                                }
+                            }
+                        }
                         self.dc_rt.DrawTextLayout(
                             origin,
                             layout,
@@ -804,13 +850,13 @@ impl IslandRenderer {
                 effect,
                 KaraokeEffect::Glow | KaraokeEffect::Bounce | KaraokeEffect::Highlight
             );
-            let draw_lit = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, lift_px: f32, wide: bool| {
+            let draw_lit = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, lift_px: f32| {
                 let draw_pt = D2D_POINT_2F {
                     x: pt.x,
                     y: pt.y - lift_px,
                 };
                 if has_word_glow {
-                    draw_halo(this, draw_pt, glow_alpha, 1.15, wide);
+                    draw_halo(this, draw_pt, glow_alpha);
                 }
                 this.dc_rt.DrawTextLayout(
                     draw_pt,
@@ -871,7 +917,7 @@ impl IslandRenderer {
                         };
                         self.dc_rt
                             .PushAxisAlignedClip(&upper_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        draw_lit(self, origin, 0.08, 0.0, false);
+                        draw_lit(self, origin, 0.08, 0.0);
                         self.dc_rt.PopAxisAlignedClip();
                     }
 
@@ -893,7 +939,7 @@ impl IslandRenderer {
                         };
                         self.dc_rt
                             .PushAxisAlignedClip(&prefix_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        draw_lit(self, origin, 0.09, 0.0, false);
+                        draw_lit(self, origin, 0.09, 0.0);
                         self.dc_rt.PopAxisAlignedClip();
                     }
 
@@ -913,11 +959,11 @@ impl IslandRenderer {
                         self.dc_rt
                             .PushAxisAlignedClip(&active_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         let active_glow = if effect == KaraokeEffect::Highlight {
-                            0.18
+                            0.14
                         } else {
-                            0.24 + 0.16 * emphasis
+                            0.18 + 0.16 * emphasis
                         };
-                        draw_lit(self, origin, active_glow, word_lift, true);
+                        draw_lit(self, origin, active_glow, word_lift);
                         self.dc_rt.PopAxisAlignedClip();
 
                         // Highlight mode adds a clean animated underline bar under the active word.

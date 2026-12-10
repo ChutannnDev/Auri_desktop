@@ -1463,8 +1463,8 @@ impl SettingsWinController {
                         KaraokeEffect::Bounce,
                         KaraokeEffect::Sweep,
                         KaraokeEffect::Highlight,
-                        KaraokeEffect::LineGlow,
-                        KaraokeEffect::LinePulse,
+                        KaraokeEffect::LineSweep,
+                        KaraokeEffect::LineFocus,
                         KaraokeEffect::Fade,
                     ]
                     .into_iter()
