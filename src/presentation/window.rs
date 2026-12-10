@@ -119,7 +119,7 @@ struct UiController {
     renderer: IslandRenderer,
     shared: Arc<Mutex<SharedBackendState>>,
     settings_shared: Arc<Mutex<SettingsSharedState>>,
-    control_tx: mpsc::Sender<MediaAction>,
+    control_tx: mpsc::Sender<Option<MediaAction>>,
     save_settings: Box<dyn Fn(&AppSettings)>,
     _apply_startup: Box<dyn Fn(StartupMode)>,
     live_clock: Box<dyn Fn(&MediaState) -> Option<(i64, bool)>>,
@@ -779,13 +779,13 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(hit) = ui.hits.iter().find(|h| h.contains(x, y)) {
                         match hit.action {
                             UiAction::Prev => {
-                                let _ = ui.control_tx.send(MediaAction::Prev);
+                                let _ = ui.control_tx.send(Some(MediaAction::Prev));
                             }
                             UiAction::TogglePlay => {
-                                let _ = ui.control_tx.send(MediaAction::Toggle);
+                                let _ = ui.control_tx.send(Some(MediaAction::Toggle));
                             }
                             UiAction::Next => {
-                                let _ = ui.control_tx.send(MediaAction::Next);
+                                let _ = ui.control_tx.send(Some(MediaAction::Next));
                             }
                             UiAction::SeekBar => {
                                 let dur_ms = ui
@@ -893,7 +893,7 @@ unsafe extern "system" fn wnd_proc(
                             guard.anchor_instant = Instant::now();
                             guard.dirty = true;
                         }
-                        let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                        let _ = ui.control_tx.send(Some(MediaAction::Seek(ms)));
                     }
                     ui.dirty = true;
                     return (true, true);
@@ -940,7 +940,7 @@ unsafe extern "system" fn wnd_proc(
                                 guard.anchor_instant = Instant::now();
                                 guard.dirty = true;
                             }
-                            let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                            let _ = ui.control_tx.send(Some(MediaAction::Seek(ms)));
                         }
                         ui.dirty = true;
                         need_repaint = true;
@@ -1003,7 +1003,7 @@ where
     }));
 
     let (lyrics_tx, lyrics_rx) = mpsc::channel::<LyricsRequest>();
-    let (control_tx, control_rx) = mpsc::channel::<MediaAction>();
+    let (control_tx, control_rx) = mpsc::channel::<Option<MediaAction>>();
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1042,10 +1042,13 @@ where
 
         let _ = RegisterHotKey(hwnd, HOTKEY_CLICK_THROUGH, MOD_CONTROL | MOD_ALT, 'L' as u32);
 
-        // Wake the UI thread immediately whenever Spotify pushes a live clock or lyrics update.
+        // Wake both Worker 1 (to pull new bridge lyrics immediately) and the UI thread
+        // (to read the live bridge clock immediately) whenever Spotify posts an update.
         {
             let hwnd_raw = hwnd.0 as isize;
+            let wake_worker_tx = control_tx.clone();
             services.set_bridge_wake(Box::new(move || {
+                let _ = wake_worker_tx.send(None);
                 let _ = PostMessageW(
                     HWND(hwnd_raw as *mut std::ffi::c_void),
                     WM_APP_WAKE,
@@ -1055,7 +1058,7 @@ where
             }));
         }
 
-        // Worker 1: SMTC Poller (400ms) + media transport executor
+        // Worker 1: SMTC Poller + media transport executor
         {
             let svc = Arc::clone(&services);
             let st = Arc::clone(&shared);
@@ -1065,8 +1068,10 @@ where
                 let mut last_choice = None;
                 loop {
                     let source = st.lock().unwrap().media_source;
-                    while let Ok(action) = control_rx.try_recv() {
-                        let _ = svc.control_media(action, source);
+                    while let Ok(ev) = control_rx.try_recv() {
+                        if let Some(action) = ev {
+                            let _ = svc.control_media(action, source);
+                        }
                     }
 
                     if let Ok(media_opt) = svc.poll_media(source) {
@@ -1233,9 +1238,13 @@ where
                     };
                     if let Ok(first) = control_rx.recv_timeout(Duration::from_millis(poll_ms)) {
                         let source = st.lock().unwrap().media_source;
-                        let _ = svc.control_media(first, source);
-                        while let Ok(action) = control_rx.try_recv() {
+                        if let Some(action) = first {
                             let _ = svc.control_media(action, source);
+                        }
+                        while let Ok(ev) = control_rx.try_recv() {
+                            if let Some(action) = ev {
+                                let _ = svc.control_media(action, source);
+                            }
                         }
                     }
                 }

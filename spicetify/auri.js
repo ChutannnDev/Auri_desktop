@@ -52,7 +52,7 @@
       const playing = Boolean(Spicetify.Player.isPlaying?.());
       const expected = lastSentPlaying ? lastSentPos + elapsed : lastSentPos;
       const jumped = Math.abs(pos - expected) > 100;
-      if (jumped || playing !== lastSentPlaying || elapsed >= 250) {
+      if (jumped || playing !== lastSentPlaying || elapsed >= 1000) {
         sendPosition();
       }
     } catch {}
@@ -81,14 +81,23 @@
       } catch {
         return; // No lyrics for this track.
       }
-      if (item.uri !== loadedUri || body?.lyrics?.syncType !== "LINE_SYNCED") return;
+      const syncType = body?.lyrics?.syncType;
+      const lines = body?.lyrics?.lines;
+      if (
+        item.uri !== loadedUri ||
+        !Array.isArray(lines) ||
+        lines.length === 0 ||
+        (syncType !== "LINE_SYNCED" && syncType !== "SYLLABLE_SYNCED")
+      ) {
+        return;
+      }
 
       payload = JSON.stringify({
         title: item.metadata.title,
         artist: item.metadata.artist_name,
         duration: Number(item.metadata.duration) / 1000,
         // A bare timestamp marks a pause, which Spotify writes as a music note.
-        syncedLyrics: body.lyrics.lines
+        syncedLyrics: lines
           .map((line) => stamp(Number(line.startTimeMs)) + (line.words === "♪" ? "" : line.words))
           .join("\n"),
       });
@@ -107,7 +116,7 @@
         else load();
       } catch {}
     }, 3000);
-    setInterval(sendPosition, 500);
+    setInterval(sendPosition, 1000);
     load();
   } catch {}
 })();
