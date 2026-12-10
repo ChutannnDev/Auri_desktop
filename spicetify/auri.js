@@ -58,10 +58,30 @@
     } catch {}
   };
 
-  const stamp = (ms) => {
-    const minutes = String(Math.floor(ms / 60000)).padStart(2, "0");
-    const seconds = ((ms % 60000) / 1000).toFixed(3).padStart(6, "0");
-    return `[${minutes}:${seconds}]`;
+  const stamp = (ms, angle = false) => {
+    const clamped = Math.max(0, Number(ms) || 0);
+    const minutes = String(Math.floor(clamped / 60000)).padStart(2, "0");
+    const seconds = ((clamped % 60000) / 1000).toFixed(3).padStart(6, "0");
+    return angle ? `<${minutes}:${seconds}>` : `[${minutes}:${seconds}]`;
+  };
+
+  const formatLine = (line) => {
+    const prefix = stamp(line.startTimeMs);
+    if (!line.words || line.words === "♪") return prefix;
+    const syls = Array.isArray(line.syllables) ? line.syllables : [];
+    if (syls.length > 0 && syls.some((s) => Number(s.startTimeMs) > 0)) {
+      let out = prefix;
+      let cursor = 0;
+      for (const s of syls) {
+        const len = Number(s.numChars) || 0;
+        const piece = len > 0 ? line.words.slice(cursor, cursor + len) : "";
+        cursor += len;
+        if (piece) out += stamp(s.startTimeMs, true) + piece;
+      }
+      if (cursor < line.words.length) out += line.words.slice(cursor);
+      return out;
+    }
+    return prefix + line.words;
   };
 
   async function load() {
@@ -97,9 +117,7 @@
         artist: item.metadata.artist_name,
         duration: Number(item.metadata.duration) / 1000,
         // A bare timestamp marks a pause, which Spotify writes as a music note.
-        syncedLyrics: lines
-          .map((line) => stamp(Number(line.startTimeMs)) + (line.words === "♪" ? "" : line.words))
-          .join("\n"),
+        syncedLyrics: lines.map(formatLine).join("\n"),
       });
       send();
     } catch {}
