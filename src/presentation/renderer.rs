@@ -683,25 +683,58 @@ impl IslandRenderer {
         dim_color: D2D1_COLOR_F,
         effect: KaraokeEffect,
         scale: f32,
+        anim_time_sec: f32,
+        enter_alpha: f32,
     ) {
         unsafe {
+            let enter = enter_alpha.clamp(0.0, 1.0);
+            let lit_color = rgba(lit_color.r, lit_color.g, lit_color.b, lit_color.a * enter);
+            let dim_color = rgba(dim_color.r, dim_color.g, dim_color.b, dim_color.a * enter);
+
             let origin = D2D_POINT_2F {
                 x: rect.left,
                 y: rect.top,
             };
 
-            let draw_halo = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32| {
-                if glow_alpha > 0.01 {
-                    let glow_col = rgba(lit_color.r, lit_color.g, lit_color.b, glow_alpha);
-                    let d = 1.1 * scale;
-                    for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
+            let draw_halo = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, radius_px: f32, wide: bool| {
+                let a = glow_alpha * enter;
+                if a <= 0.01 {
+                    return;
+                }
+                let d = radius_px * scale;
+                let inner_col = rgba(lit_color.r, lit_color.g, lit_color.b, a);
+                for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
+                    this.dc_rt.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: pt.x + dx,
+                            y: pt.y + dy,
+                        },
+                        layout,
+                        this.set_brush(inner_col),
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+                if wide {
+                    let d2 = radius_px * 2.1 * scale;
+                    let diag = d2 * 0.707;
+                    let outer_col = rgba(lit_color.r, lit_color.g, lit_color.b, a * 0.48);
+                    for (dx, dy) in [
+                        (-d2, 0.0),
+                        (d2, 0.0),
+                        (0.0, -d2),
+                        (0.0, d2),
+                        (-diag, -diag),
+                        (diag, -diag),
+                        (-diag, diag),
+                        (diag, diag),
+                    ] {
                         this.dc_rt.DrawTextLayout(
                             D2D_POINT_2F {
                                 x: pt.x + dx,
                                 y: pt.y + dy,
                             },
                             layout,
-                            this.set_brush(glow_col),
+                            this.set_brush(outer_col),
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         );
                     }
@@ -714,29 +747,49 @@ impl IslandRenderer {
                 KaraokeEffect::Fade | KaraokeEffect::LineGlow | KaraokeEffect::LinePulse
             ) || words.is_empty()
             {
-                let line_glow = match effect {
-                    KaraokeEffect::LineGlow => 0.20,
-                    KaraokeEffect::LinePulse => {
-                        let frac = match (words.first(), words.last()) {
-                            (Some(first), Some(last)) if last.end_ms > first.start_ms => {
-                                ((effective_ms - first.start_ms) as f32
-                                    / (last.end_ms - first.start_ms) as f32)
-                                    .clamp(0.0, 1.0)
-                            }
-                            _ => 0.5,
-                        };
-                        0.08 + 0.24 * (frac * std::f32::consts::PI).sin()
+                match effect {
+                    KaraokeEffect::LineGlow => {
+                        // Steady, rich dual-ring luminous halo across the entire line.
+                        draw_halo(self, origin, 0.34, 1.35, true);
+                        self.dc_rt.DrawTextLayout(
+                            origin,
+                            layout,
+                            self.set_brush(lit_color),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
                     }
-                    KaraokeEffect::Glow | KaraokeEffect::Bounce if words.is_empty() => 0.16,
-                    _ => 0.0,
-                };
-                draw_halo(self, origin, line_glow);
-                self.dc_rt.DrawTextLayout(
-                    origin,
-                    layout,
-                    self.set_brush(lit_color),
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
+                    KaraokeEffect::LinePulse => {
+                        // Clearly breathing opacity + rhythmic expanding halo.
+                        let wave = 0.5 + 0.5 * (anim_time_sec * 3.8).sin();
+                        let text_alpha = lit_color.a * (0.58 + 0.42 * wave);
+                        let glow_alpha = 0.04 + 0.40 * wave;
+                        let radius = 0.9 + 1.0 * wave;
+                        draw_halo(self, origin, glow_alpha, radius, true);
+                        self.dc_rt.DrawTextLayout(
+                            origin,
+                            layout,
+                            self.set_brush(rgba(lit_color.r, lit_color.g, lit_color.b, text_alpha)),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                    KaraokeEffect::Glow | KaraokeEffect::Bounce if words.is_empty() => {
+                        draw_halo(self, origin, 0.24, 1.2, true);
+                        self.dc_rt.DrawTextLayout(
+                            origin,
+                            layout,
+                            self.set_brush(lit_color),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                    _ => {
+                        self.dc_rt.DrawTextLayout(
+                            origin,
+                            layout,
+                            self.set_brush(lit_color),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
                 return;
             }
 
@@ -751,13 +804,13 @@ impl IslandRenderer {
                 effect,
                 KaraokeEffect::Glow | KaraokeEffect::Bounce | KaraokeEffect::Highlight
             );
-            let draw_lit = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, lift_px: f32| {
+            let draw_lit = |this: &Self, pt: D2D_POINT_2F, glow_alpha: f32, lift_px: f32, wide: bool| {
                 let draw_pt = D2D_POINT_2F {
                     x: pt.x,
                     y: pt.y - lift_px,
                 };
                 if has_word_glow {
-                    draw_halo(this, draw_pt, glow_alpha);
+                    draw_halo(this, draw_pt, glow_alpha, 1.15, wide);
                 }
                 this.dc_rt.DrawTextLayout(
                     draw_pt,
@@ -818,7 +871,7 @@ impl IslandRenderer {
                         };
                         self.dc_rt
                             .PushAxisAlignedClip(&upper_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        draw_lit(self, origin, 0.08, 0.0);
+                        draw_lit(self, origin, 0.08, 0.0, false);
                         self.dc_rt.PopAxisAlignedClip();
                     }
 
@@ -840,7 +893,7 @@ impl IslandRenderer {
                         };
                         self.dc_rt
                             .PushAxisAlignedClip(&prefix_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        draw_lit(self, origin, 0.09, 0.0);
+                        draw_lit(self, origin, 0.09, 0.0, false);
                         self.dc_rt.PopAxisAlignedClip();
                     }
 
@@ -860,11 +913,11 @@ impl IslandRenderer {
                         self.dc_rt
                             .PushAxisAlignedClip(&active_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         let active_glow = if effect == KaraokeEffect::Highlight {
-                            0.14
+                            0.18
                         } else {
-                            0.18 + 0.16 * emphasis
+                            0.24 + 0.16 * emphasis
                         };
-                        draw_lit(self, origin, active_glow, word_lift);
+                        draw_lit(self, origin, active_glow, word_lift, true);
                         self.dc_rt.PopAxisAlignedClip();
 
                         // Highlight mode adds a clean animated underline bar under the active word.
@@ -883,7 +936,12 @@ impl IslandRenderer {
                             };
                             self.dc_rt.FillRoundedRectangle(
                                 &bar,
-                                self.set_brush(rgba(lit_color.r, lit_color.g, lit_color.b, 0.78)),
+                                self.set_brush(rgba(
+                                    lit_color.r,
+                                    lit_color.g,
+                                    lit_color.b,
+                                    0.82 * enter,
+                                )),
                             );
                         }
                     }
@@ -901,6 +959,8 @@ impl IslandRenderer {
         fmt: &IDWriteTextFormat,
         settings: &AppSettings,
         s: f32,
+        anim_time_sec: f32,
+        enter_alpha: f32,
     ) {
         let (text, words) = match &line.romanized_text {
             Some(rom) if settings.romaji_mode == RomajiMode::Romaji => {
@@ -927,6 +987,8 @@ impl IslandRenderer {
                 rgba(1.0, 1.0, 1.0, 0.30),
                 settings.karaoke_effect,
                 s,
+                anim_time_sec,
+                enter_alpha,
             );
         }
     }
@@ -1288,6 +1350,8 @@ impl IslandRenderer {
     ) {
         let lyr_w = (lyr_r - lyr_l).max(60.0);
         let slide = snap.lyric_slide_px * s;
+        let enter_t = (1.0 - snap.lyric_slide_px / 26.0).clamp(0.0, 1.0);
+        let enter_alpha = 0.22 + 0.78 * enter_t;
 
         if snap.media.is_none() {
             self.draw_plain_text(
@@ -1363,6 +1427,11 @@ impl IslandRenderer {
                 // Overlapping vocals: keep the earlier line bright while it is still being sung.
                 let still_sung = snap.lyrics.lines[prev_idx].end_ms > effective_ms;
                 let fmt = self.fmt_card_dim.clone();
+                let prev_alpha = if still_sung {
+                    0.80
+                } else {
+                    0.34 + 0.44 * (1.0 - enter_t)
+                };
                 self.draw_fitted_text(
                     &snap.lyrics.lines[prev_idx].text,
                     &fmt,
@@ -1372,7 +1441,7 @@ impl IslandRenderer {
                         right: lyr_r,
                         bottom: y_center - 24.0 * s + slide,
                     },
-                    rgba(1.0, 1.0, 1.0, if still_sung { 0.80 } else { 0.34 }),
+                    rgba(1.0, 1.0, 1.0, prev_alpha),
                     font_key,
                 );
             }
@@ -1409,6 +1478,8 @@ impl IslandRenderer {
                         rgba(1.0, 1.0, 1.0, 0.42),
                         snap.settings.karaoke_effect,
                         s,
+                        snap.anim_time_sec,
+                        enter_alpha,
                     );
                 }
                 if let Some(rom) = &active_line.romanized_text {
@@ -1437,6 +1508,8 @@ impl IslandRenderer {
                             rgba(1.0, 1.0, 1.0, 0.36),
                             snap.settings.karaoke_effect,
                             s,
+                            snap.anim_time_sec,
+                            enter_alpha,
                         );
                     }
                 }
@@ -1474,6 +1547,8 @@ impl IslandRenderer {
                         rgba(1.0, 1.0, 1.0, 0.42),
                         snap.settings.karaoke_effect,
                         s,
+                        snap.anim_time_sec,
+                        enter_alpha,
                     );
                 }
             }
@@ -1504,7 +1579,16 @@ impl IslandRenderer {
                 bottom: y_center + (top + 20.0) * s + slide,
             };
             let fmt = self.fmt_card_romaji.clone();
-            self.draw_backing_vocal(backing, effective_ms, rect, &fmt, snap.settings, s);
+            self.draw_backing_vocal(
+                backing,
+                effective_ms,
+                rect,
+                &fmt,
+                snap.settings,
+                s,
+                snap.anim_time_sec,
+                enter_alpha,
+            );
         }
 
         if !single_line {
@@ -2701,13 +2785,17 @@ impl IslandRenderer {
                                 let has_rom = line.romanized_text.is_some();
                                 let mode = snap.settings.romaji_mode;
                                 let font_key = snap.settings.lyrics_font_px;
+                                let pill_enter_t =
+                                    (1.0 - snap.lyric_slide_px / 26.0).clamp(0.0, 1.0);
+                                let pill_enter_alpha = 0.25 + 0.75 * pill_enter_t;
+                                let pill_slide = snap.lyric_slide_px * 0.42 * s;
 
                                 if has_rom && mode == RomajiMode::Both {
                                     let r1 = D2D_RECT_F {
                                         left: text_l,
-                                        top: 4.0 * s,
+                                        top: 4.0 * s + pill_slide,
                                         right: text_r,
-                                        bottom: 26.0 * s,
+                                        bottom: 26.0 * s + pill_slide,
                                     };
                                     if let Some(layout) = Self::get_or_build_layout(
                                         &self.dwrite_factory,
@@ -2728,14 +2816,16 @@ impl IslandRenderer {
                                             rgba(1.0, 1.0, 1.0, 0.48),
                                             snap.settings.karaoke_effect,
                                             s,
+                                            snap.anim_time_sec,
+                                            pill_enter_alpha,
                                         );
                                     }
                                     if let Some(rom) = &line.romanized_text {
                                         let r2 = D2D_RECT_F {
                                             left: text_l,
-                                            top: 25.0 * s,
+                                            top: 25.0 * s + pill_slide,
                                             right: text_r,
-                                            bottom: 48.0 * s,
+                                            bottom: 48.0 * s + pill_slide,
                                         };
                                         if let Some(rlayout) = Self::get_or_build_layout(
                                             &self.dwrite_factory,
@@ -2756,6 +2846,8 @@ impl IslandRenderer {
                                                 rgba(1.0, 1.0, 1.0, 0.42),
                                                 snap.settings.karaoke_effect,
                                                 s,
+                                                snap.anim_time_sec,
+                                                pill_enter_alpha,
                                             );
                                         }
                                     }
@@ -2770,13 +2862,13 @@ impl IslandRenderer {
                                     };
                                     let r1 = D2D_RECT_F {
                                         left: text_l,
-                                        top: 2.0,
+                                        top: 2.0 + pill_slide,
                                         right: text_r,
-                                        bottom: if line.background.is_some() {
+                                        bottom: (if line.background.is_some() {
                                             hf * 0.55
                                         } else {
                                             hf - 2.0
-                                        },
+                                        }) + pill_slide,
                                     };
                                     if let Some(layout) = Self::get_or_build_layout(
                                         &self.dwrite_factory,
@@ -2797,6 +2889,8 @@ impl IslandRenderer {
                                             rgba(1.0, 1.0, 1.0, 0.48),
                                             snap.settings.karaoke_effect,
                                             s,
+                                            snap.anim_time_sec,
+                                            pill_enter_alpha,
                                         );
                                     }
                                 }
@@ -2804,9 +2898,9 @@ impl IslandRenderer {
                                     let stacked = has_rom && mode == RomajiMode::Both;
                                     let rect = D2D_RECT_F {
                                         left: text_l,
-                                        top: if stacked { 46.0 * s } else { hf * 0.55 },
+                                        top: (if stacked { 46.0 * s } else { hf * 0.55 }) + pill_slide,
                                         right: text_r,
-                                        bottom: hf - 3.0 * s,
+                                        bottom: hf - 3.0 * s + pill_slide,
                                     };
                                     let fmt = self.fmt_pill_romaji.clone();
                                     self.draw_backing_vocal(
@@ -2816,6 +2910,8 @@ impl IslandRenderer {
                                         &fmt,
                                         snap.settings,
                                         s,
+                                        snap.anim_time_sec,
+                                        pill_enter_alpha,
                                     );
                                 }
                             } else if let Some(first) = snap.lyrics.lines.first() {
