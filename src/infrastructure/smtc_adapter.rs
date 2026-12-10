@@ -332,6 +332,39 @@ fn build_blurred_bg_bgra(img: &image::DynamicImage) -> (u32, u32, Vec<u8>) {
     (W as u32, H as u32, bgra)
 }
 
+pub fn decode_album_art_bytes(bytes: &[u8]) -> Option<Arc<AlbumArt>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (bg_blur_w, bg_blur_h, bg_blur_bgra) = build_blurred_bg_bgra(&img);
+    let resized = img.resize_to_fill(96, 96, FilterType::Triangle).to_rgba8();
+    let rgba = resized.as_raw();
+    let accent_rgb = extract_accent_from_rgba(rgba);
+    let palette = extract_palette_from_rgba(rgba, 96, 96, accent_rgb);
+
+    // Convert RGBA8 to premultiplied BGRA8 for Direct2D
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let a = px[3] as u16;
+        let r = ((px[0] as u16 * a) / 255) as u8;
+        let g = ((px[1] as u16 * a) / 255) as u8;
+        let b = ((px[2] as u16 * a) / 255) as u8;
+        bgra.push(b);
+        bgra.push(g);
+        bgra.push(r);
+        bgra.push(px[3]);
+    }
+
+    Some(Arc::new(AlbumArt {
+        width: 96,
+        height: 96,
+        bgra_premul: bgra,
+        accent_rgb,
+        palette,
+        bg_blur_w,
+        bg_blur_h,
+        bg_blur_bgra,
+    }))
+}
+
 fn read_and_decode_album_art(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
 ) -> Option<Arc<AlbumArt>> {
@@ -366,36 +399,7 @@ fn read_and_decode_album_art(
         return None;
     }
 
-    let img = image::load_from_memory(&bytes).ok()?;
-    let (bg_blur_w, bg_blur_h, bg_blur_bgra) = build_blurred_bg_bgra(&img);
-    let resized = img.resize_to_fill(96, 96, FilterType::Triangle).to_rgba8();
-    let rgba = resized.as_raw();
-    let accent_rgb = extract_accent_from_rgba(rgba);
-    let palette = extract_palette_from_rgba(rgba, 96, 96, accent_rgb);
-
-    // Convert RGBA8 to premultiplied BGRA8 for Direct2D
-    let mut bgra = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
-        let a = px[3] as u16;
-        let r = ((px[0] as u16 * a) / 255) as u8;
-        let g = ((px[1] as u16 * a) / 255) as u8;
-        let b = ((px[2] as u16 * a) / 255) as u8;
-        bgra.push(b);
-        bgra.push(g);
-        bgra.push(r);
-        bgra.push(px[3]);
-    }
-
-    Some(Arc::new(AlbumArt {
-        width: 96,
-        height: 96,
-        bgra_premul: bgra,
-        accent_rgb,
-        palette,
-        bg_blur_w,
-        bg_blur_h,
-        bg_blur_bgra,
-    }))
+    decode_album_art_bytes(&bytes)
 }
 
 impl WindowsSmtcAdapter {

@@ -245,7 +245,7 @@ fn repaint_now(hwnd: HWND) {
             } else if media.is_none() && !sg.current_track_key.is_empty() {
                 sg.current_track_key.clear();
             }
-            let sources_changed = backend_dirty && {
+            let sources_changed = {
                 let guard = ui.shared.lock().unwrap();
                 if sg.lyrics_sources != guard.lyrics_sources {
                     sg.lyrics_sources = guard.lyrics_sources.clone();
@@ -1099,6 +1099,7 @@ where
                             let mut guard = st.lock().unwrap();
                             if guard.lyrics_sources != sources {
                                 guard.lyrics_sources = sources;
+                                guard.dirty = true;
                                 wake = true;
                             }
                             if let Some(aligned) = synced_online {
@@ -1269,11 +1270,13 @@ where
                     let req = newest_request(first, &lyrics_rx);
                     let req_key = req.media.track_key();
                     let outcome = svc.load_track_lyrics(&req.media, req.choice, req.song_start);
+                    let sources = svc.lyrics_sources(&req.media);
                     let mut updated = false;
                     {
                         let mut guard = st.lock().unwrap();
                         if guard.lyrics_request == req.id && guard.track_key == req_key {
                             guard.loading_lyrics = false;
+                            guard.lyrics_sources = sources;
                             guard.dirty = true;
                             updated = true;
                             match outcome {

@@ -7,13 +7,15 @@ use crate::domain::matching::{
     match_track, rank_lyrics, same_timing,
 };
 use crate::domain::{
-    AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
+    AlbumArt, AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
     LyricsRecord, LyricsSource, MediaAction, MediaSessionPort, MediaSource, MediaState, RomanizerPort,
     SettingsPort, SongLanguage, StallClock, StartupPort, TrackLyrics,
 };
+use crate::infrastructure::smtc_adapter::decode_album_art_bytes;
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn is_spotify(media: &MediaState) -> bool {
     media.source_app.to_ascii_lowercase().contains("spotify")
@@ -49,6 +51,8 @@ pub struct AppServices<
     lyrics_cache: Mutex<HashMap<String, SongLyrics>>,
     /// Keeps other players' lyrics moving when they report a frozen position.
     stall_clock: Mutex<StallClock>,
+    /// Fallback Spotify CDN album art cached by URL when Windows SMTC omits the thumbnail.
+    art_url_cache: Mutex<Option<(String, Option<Arc<AlbumArt>>)>>,
     started: Instant,
 }
 
@@ -78,6 +82,7 @@ impl<
             bridge_cache: Mutex::new(None),
             lyrics_cache: Mutex::new(HashMap::new()),
             stall_clock: Mutex::new(StallClock::default()),
+            art_url_cache: Mutex::new(None),
             started: Instant::now(),
         }
     }
@@ -147,7 +152,41 @@ impl<
                 position_ms
             };
             media.is_playing = clock.is_playing;
+            if media.album_art.is_none() {
+                if let Some(url) = clock.art_url.as_deref() {
+                    media.album_art = self.fetch_cached_art_url(url);
+                }
+            }
         }
+    }
+
+    fn fetch_cached_art_url(&self, url: &str) -> Option<Arc<AlbumArt>> {
+        if !url.starts_with("https://i.scdn.co/") {
+            return None;
+        }
+        if let Ok(guard) = self.art_url_cache.lock() {
+            if let Some((cached_url, art)) = guard.as_ref() {
+                if cached_url == url {
+                    return art.as_ref().map(Arc::clone);
+                }
+            }
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout_read(Duration::from_secs(3))
+            .build();
+        let art = agent.get(url).call().ok().and_then(|resp| {
+            let mut bytes = Vec::new();
+            resp.into_reader()
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            decode_album_art_bytes(&bytes)
+        });
+        if let Ok(mut guard) = self.art_url_cache.lock() {
+            *guard = Some((url.to_string(), art.as_ref().map(Arc::clone)));
+        }
+        art
     }
 
     /// Registers a wake callback fired immediately when Spotify pushes a new position or lyrics.
@@ -799,6 +838,7 @@ mod tests {
                 artist: "Artist".into(),
                 position_ms: 9_000,
                 is_playing,
+                art_url: None,
             };
             let services = AppServices::new(
                 Playing,

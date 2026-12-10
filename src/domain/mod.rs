@@ -701,6 +701,8 @@ pub struct BridgeClock {
     pub artist: String,
     pub position_ms: i64,
     pub is_playing: bool,
+    #[serde(default)]
+    pub art_url: Option<String>,
 }
 
 impl BridgeClock {

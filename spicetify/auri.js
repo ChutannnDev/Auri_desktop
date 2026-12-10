@@ -23,6 +23,15 @@
   };
   const send = () => payload && post("/lyrics", payload);
 
+  const resolveArtUrl = (meta) => {
+    const raw = meta?.image_xlarge_url || meta?.image_large_url || meta?.image_url || "";
+    if (typeof raw !== "string" || !raw) return undefined;
+    if (raw.startsWith("spotify:image:")) {
+      return `https://i.scdn.co/image/${raw.slice("spotify:image:".length)}`;
+    }
+    return raw.startsWith("https://") ? raw : undefined;
+  };
+
   // Spotify's own clock, which Windows SMTC only reports every few seconds.
   const sendPosition = () => {
     try {
@@ -38,6 +47,7 @@
         artist: item.metadata.artist_name,
         positionMs: pos,
         isPlaying: playing,
+        artUrl: resolveArtUrl(item.metadata),
       }));
     } catch {}
   };
