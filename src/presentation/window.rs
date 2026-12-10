@@ -1219,13 +1219,20 @@ where
             });
         }
 
-        // Worker 2: Background lyrics fetcher & romanizer (warms kakasi dictionary at startup)
+        // Warmup romanizer & AMLL index on a separate thread so Worker 2 serves song #1 immediately.
+        {
+            let svc = Arc::clone(&services);
+            std::thread::spawn(move || {
+                svc.warmup_romanizer();
+            });
+        }
+
+        // Worker 2: Background lyrics fetcher & romanizer
         {
             let svc = Arc::clone(&services);
             let st = Arc::clone(&shared);
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
-                svc.warmup_romanizer();
                 while let Ok(first) = lyrics_rx.recv() {
                     let req = newest_request(first, &lyrics_rx);
                     let req_key = req.media.track_key();
