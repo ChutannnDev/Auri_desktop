@@ -30,26 +30,121 @@ fn primary_artist(artist: &str) -> &str {
 }
 
 /// Video/upload tags that are not part of a song title.
-const TITLE_NOISE: [&str; 16] = [
-    "official", "video", "audio", "lyric", "lyrics", "visualizer", "mv", "m/v", "hd", "hq",
-    "4k", "1080p", "720p", "explicit", "clean", "live",
+const TITLE_NOISE: [&str; 32] = [
+    "official", "video", "audio", "lyric", "lyrics", "visualizer", "mv", "m/v", "pv", "hd", "hq",
+    "4k", "uhd", "1080p", "720p", "60fps", "explicit", "clean", "live", "performance", "clip",
+    "stage", "fancam", "session", "sessions", "color", "coded", "karaoke", "320kbps", "kbps",
+    "mp3", "flac",
 ];
 const AUDIO_EXTENSIONS: [&str; 9] =
     [".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".wma", ".alac"];
 
-/// True when a bracketed part like `(Official Music Video)` only describes the upload.
+/// True when a bracketed part like `(Official Music Video)` or `[Live Clip]` only describes the upload.
 fn is_noise_group(inner: &str) -> bool {
     let words: Vec<String> = inner
-        .split(|c: char| c.is_whitespace() || c == '-' || c == '|')
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '|' || c == '/')
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    !words.is_empty()
-        && words.iter().any(|w| TITLE_NOISE.contains(&w.as_str()) && w != "live")
-        && words.iter().all(|w| {
-            TITLE_NOISE.contains(&w.as_str())
-                || ["music", "the", "with", "version", "full", "remastered"].contains(&w.as_str())
-        })
+    let has_noise = words.iter().any(|w| TITLE_NOISE.contains(&w.as_str()));
+    let all_allowed = words.iter().all(|w| {
+        TITLE_NOISE.contains(&w.as_str())
+            || [
+                "music", "the", "with", "version", "ver", "ver.", "full", "remastered",
+                "remaster", "eng", "sub", "subs", "rom", "han", "kan", "cc",
+            ]
+            .contains(&w.as_str())
+    });
+    !words.is_empty() && has_noise && all_allowed
+}
+
+fn strip_trailing_mv_tags(title: &str) -> String {
+    let mut t = title.trim();
+    // Drop trailing ` | Live Clip`, ` | Official MV`, etc.
+    if let Some((left, right)) = t.rsplit_once(" | ") {
+        let r = right.to_ascii_lowercase();
+        let right_is_noise = is_noise_group(right)
+            || [
+                "official", "mv", "m/v", "live", "clip", "performance", "stage", "lyrics",
+                "audio", "video", "first take", "colors", "kbs", "mnet", "sbs", "mbc", "1thek",
+            ]
+            .iter()
+            .any(|k| r.contains(k));
+        if right_is_noise && !left.trim().is_empty() {
+            t = left.trim();
+        }
+    }
+    // Strip trailing unbracketed upload suffixes like `Official MV`, `Live MV`, `M/V`, `MV`.
+    loop {
+        let lower = t.to_ascii_lowercase();
+        let mut stripped = None;
+        for suffix in [
+            " official music video",
+            " official live video",
+            " official live performance",
+            " official lyric video",
+            " official video",
+            " official audio",
+            " official m/v",
+            " official mv",
+            " music video",
+            " lyric video",
+            " live performance",
+            " live video",
+            " live clip",
+            " live mv",
+            " m/v",
+            " mv",
+        ] {
+            if lower.ends_with(suffix) && t.len() > suffix.len() {
+                stripped = Some(t[..t.len() - suffix.len()].trim());
+                break;
+            }
+        }
+        match stripped {
+            Some(next) if !next.is_empty() => t = next,
+            _ => break,
+        }
+    }
+    t.to_string()
+}
+
+fn is_publisher_channel(artist: &str) -> bool {
+    let lower = artist.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    [
+        "smtown", "hybe", "jyp", "yg entertainment", "starship", "1thek", "stone music",
+        "the first take", "kbs", "mnet", "sbs", "mbc", "colors", "vevo", "entertainment",
+        "records", "labels", "music", "channel", "unknown artist", "unknown", "various artists",
+        "youtube",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+fn extract_quoted_title(title: &str) -> Option<(String, String)> {
+    for (open, close) in [('"', '"'), ('\'', '\''), ('‘', '’'), ('「', '」'), ('『', '』')] {
+        let Some(start) = title.find(open) else {
+            continue;
+        };
+        let open_len = open.len_utf8();
+        let rest = &title[start + open_len..];
+        let Some(rel_end) = rest.find(close) else {
+            continue;
+        };
+        let left = title[..start].trim();
+        let quoted = rest[..rel_end].trim();
+        if !left.is_empty() && !quoted.is_empty() {
+            // Strip parenthesized alt name from artist prefix like `NewJeans (뉴진스)`
+            let clean_artist = left.split('(').next().unwrap_or(left).trim();
+            if !clean_artist.is_empty() {
+                return Some((clean_artist.to_string(), quoted.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn strip_noise_groups(title: &str) -> String {
@@ -105,18 +200,37 @@ pub fn clean_media_metadata(title: &str, artist: &str) -> (String, String) {
         }
         title = title.replace('_', " ");
     }
-    let mut title = strip_noise_groups(&title);
+    let mut title = strip_trailing_mv_tags(&strip_noise_groups(&title));
     let mut artist = clean_channel_artist(artist);
+    if matches!(
+        artist.to_ascii_lowercase().as_str(),
+        "unknown artist" | "unknown" | "various artists" | "youtube"
+    ) {
+        artist.clear();
+    }
 
-    if let Some((left, right)) = title.split_once(" - ").or_else(|| title.split_once(" – ")) {
+    if let Some((left, right)) = title
+        .split_once(" - ")
+        .or_else(|| title.split_once(" – "))
+        .or_else(|| title.split_once(" — "))
+    {
         let (left, right) = (left.trim().to_string(), right.trim().to_string());
-        if !left.is_empty() && !right.is_empty() {
-            if artist.is_empty() {
+        let right_is_number = !right.is_empty() && right.chars().all(|c| c.is_ascii_digit());
+        if !left.is_empty() && !right.is_empty() && !right_is_number {
+            if artist.is_empty() || is_publisher_channel(&artist) {
                 artist = left;
                 title = right;
             } else if names_match(&left, &artist) {
+                if left.len() < artist.len() {
+                    artist = left;
+                }
                 title = right;
             }
+        }
+    } else if artist.is_empty() || is_publisher_channel(&artist) {
+        if let Some((parsed_artist, parsed_title)) = extract_quoted_title(&title) {
+            artist = parsed_artist;
+            title = parsed_title;
         }
     }
     (title, artist)
@@ -984,6 +1098,18 @@ mod tests {
         assert_eq!(c("Song (Live at Wembley)", "A"), ("Song (Live at Wembley)".into(), "A".into()));
         assert_eq!(c("Song (feat. B) [Lyrics]", "A").0, "Song (feat. B)");
         assert_eq!(c("Blink - 182", "Band").0, "Blink - 182");
+        assert_eq!(
+            c("Hearts2Hearts 'RUDE!' MV", "SMTOWN"),
+            ("RUDE!".into(), "Hearts2Hearts".into())
+        );
+        assert_eq!(
+            c("IU - Love wins all | Live Clip", "이지금 [IU Official]"),
+            ("Love wins all".into(), "IU".into())
+        );
+        assert_eq!(
+            c("01 - Artist - Song [320kbps].mp3", "Unknown Artist"),
+            ("Song".into(), "Artist".into())
+        );
     }
 
     #[test]

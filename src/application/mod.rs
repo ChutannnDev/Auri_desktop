@@ -199,13 +199,31 @@ impl<
         let fetched = self
             .lyrics
             .fetch_all(&media.title, &media.artist, &media.album, duration_sec);
-        let (candidates, complete) = match fetched {
+        let (candidates, mut complete) = match fetched {
             Ok(fetched) => fetched,
             Err(e) => return self.show_cached(media, choice).ok_or(e),
         };
         let candidates = drop_other_versions(&media.title, candidates);
+        let mut options = rank_lyrics(&media.title, &media.artist, candidates.clone(), duration_sec);
+
+        // YouTube MVs / Live MVs and downloaded MP3s often have extra intro/outro silence or
+        // applause, making their duration > 4s off from the studio master. Retry without a
+        // strict duration filter for non-Spotify players when nothing matched.
+        if options.is_empty() && !is_spotify(media) && duration_sec.is_some() {
+            options = rank_lyrics(&media.title, &media.artist, candidates, None);
+            if options.is_empty() {
+                if let Ok((retry_cands, retry_complete)) =
+                    self.lyrics.fetch_all(&media.title, &media.artist, &media.album, None)
+                {
+                    let retry_cands = drop_other_versions(&media.title, retry_cands);
+                    options = rank_lyrics(&media.title, &media.artist, retry_cands, None);
+                    complete = retry_complete;
+                }
+            }
+        }
+
         let song = SongLyrics {
-            options: rank_lyrics(&media.title, &media.artist, candidates, duration_sec),
+            options,
             built: HashMap::new(),
             complete,
         };
