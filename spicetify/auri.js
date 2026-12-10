@@ -15,39 +15,47 @@
   let lastSentPlaying = false;
 
   // Fails quietly while Auri is not running.
-  const post = (path, body) => fetch(BRIDGE + path, { method: "POST", body }).catch(() => {});
+  const post = (path, body) => {
+    try {
+      fetch(BRIDGE + path, { method: "POST", body }).catch(() => {});
+    } catch {}
+  };
   const send = () => payload && post("/lyrics", payload);
 
   // Spotify's own clock, which Windows SMTC only reports every few seconds.
   const sendPosition = () => {
-    const item = Spicetify.Player.data?.item;
-    if (!item?.metadata) return;
-    const pos = Math.round(Spicetify.Player.getProgress());
-    const playing = Spicetify.Player.isPlaying();
-    lastSentPos = pos;
-    lastSentAt = Date.now();
-    lastSentPlaying = playing;
-    post("/position", JSON.stringify({
-      title: item.metadata.title,
-      artist: item.metadata.artist_name,
-      positionMs: pos,
-      isPlaying: playing,
-    }));
+    try {
+      const item = Spicetify.Player.data?.item;
+      if (!item?.metadata) return;
+      const pos = Math.round(Number(Spicetify.Player.getProgress?.()) || 0);
+      const playing = Boolean(Spicetify.Player.isPlaying?.());
+      lastSentPos = pos;
+      lastSentAt = Date.now();
+      lastSentPlaying = playing;
+      post("/position", JSON.stringify({
+        title: item.metadata.title,
+        artist: item.metadata.artist_name,
+        positionMs: pos,
+        isPlaying: playing,
+      }));
+    } catch {}
   };
 
   // Detect seek jumps immediately and keep drift tightly clamped during playback.
   const onProgress = () => {
-    const item = Spicetify.Player.data?.item;
-    if (!item?.metadata) return;
-    const now = Date.now();
-    const elapsed = now - lastSentAt;
-    const pos = Math.round(Spicetify.Player.getProgress());
-    const playing = Spicetify.Player.isPlaying();
-    const expected = lastSentPlaying ? lastSentPos + elapsed : lastSentPos;
-    const jumped = Math.abs(pos - expected) > 100;
-    if (jumped || playing !== lastSentPlaying || elapsed >= 250) {
-      sendPosition();
-    }
+    try {
+      const item = Spicetify.Player.data?.item;
+      if (!item?.metadata) return;
+      const now = Date.now();
+      const elapsed = now - lastSentAt;
+      const pos = Math.round(Number(Spicetify.Player.getProgress?.()) || 0);
+      const playing = Boolean(Spicetify.Player.isPlaying?.());
+      const expected = lastSentPlaying ? lastSentPos + elapsed : lastSentPos;
+      const jumped = Math.abs(pos - expected) > 100;
+      if (jumped || playing !== lastSentPlaying || elapsed >= 250) {
+        sendPosition();
+      }
+    } catch {}
   };
 
   const stamp = (ms) => {
@@ -57,40 +65,49 @@
   };
 
   async function load() {
-    sendPosition();
-    const item = Spicetify.Player.data?.item;
-    loadedUri = item?.uri ?? null;
-    payload = null;
-    const [, type, id] = loadedUri?.split(":") ?? [];
-    if (type !== "track") return;
-
-    let body;
     try {
-      body = await Spicetify.CosmosAsync.get(
-        `https://spclient.wg.spotify.com/color-lyrics/v2/track/${id}?format=json&vocalRemoval=false&market=from_token`
-      );
-    } catch {
-      return; // No lyrics for this track.
-    }
-    if (item.uri !== loadedUri || body?.lyrics?.syncType !== "LINE_SYNCED") return;
+      sendPosition();
+      const item = Spicetify.Player.data?.item;
+      loadedUri = item?.uri ?? null;
+      payload = null;
+      const [, type, id] = loadedUri?.split(":") ?? [];
+      if (type !== "track") return;
 
-    payload = JSON.stringify({
-      title: item.metadata.title,
-      artist: item.metadata.artist_name,
-      duration: Number(item.metadata.duration) / 1000,
-      // A bare timestamp marks a pause, which Spotify writes as a music note.
-      syncedLyrics: body.lyrics.lines
-        .map((line) => stamp(Number(line.startTimeMs)) + (line.words === "♪" ? "" : line.words))
-        .join("\n"),
-    });
-    send();
+      let body;
+      try {
+        body = await Spicetify.CosmosAsync.get(
+          `https://spclient.wg.spotify.com/color-lyrics/v2/track/${id}?format=json&vocalRemoval=false&market=from_token`
+        );
+      } catch {
+        return; // No lyrics for this track.
+      }
+      if (item.uri !== loadedUri || body?.lyrics?.syncType !== "LINE_SYNCED") return;
+
+      payload = JSON.stringify({
+        title: item.metadata.title,
+        artist: item.metadata.artist_name,
+        duration: Number(item.metadata.duration) / 1000,
+        // A bare timestamp marks a pause, which Spotify writes as a music note.
+        syncedLyrics: body.lyrics.lines
+          .map((line) => stamp(Number(line.startTimeMs)) + (line.words === "♪" ? "" : line.words))
+          .join("\n"),
+      });
+      send();
+    } catch {}
   }
 
-  Spicetify.Player.addEventListener("songchange", load);
-  Spicetify.Player.addEventListener("onplaypause", sendPosition);
-  Spicetify.Player.addEventListener("onprogress", onProgress);
-  // Re-sent so that Auri started mid-song still gets it.
-  setInterval(() => (Spicetify.Player.data?.item?.uri === loadedUri ? send() : load()), 3000);
-  setInterval(sendPosition, 500);
-  load();
+  try {
+    Spicetify.Player.addEventListener("songchange", load);
+    Spicetify.Player.addEventListener("onplaypause", sendPosition);
+    Spicetify.Player.addEventListener("onprogress", onProgress);
+    // Re-sent so that Auri started mid-song still gets it.
+    setInterval(() => {
+      try {
+        if (Spicetify.Player.data?.item?.uri === loadedUri) send();
+        else load();
+      } catch {}
+    }, 3000);
+    setInterval(sendPosition, 500);
+    load();
+  } catch {}
 })();
