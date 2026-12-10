@@ -302,6 +302,8 @@ impl MediaState {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub enum LyricsSource {
+    /// Pushed by Spotify through the bridge (wins tie-breakers when scores are equal).
+    Spotify,
     Amll,
     Kugou,
     Netease,
@@ -309,8 +311,6 @@ pub enum LyricsSource {
     #[default]
     Lrclib,
     Musixmatch,
-    /// Pushed by Spotify through the bridge.
-    Spotify,
 }
 
 impl LyricsSource {

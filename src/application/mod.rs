@@ -321,32 +321,58 @@ impl<
     /// Lyrics Spotify pushed for this track.
     /// - Explicit `Spotify` choice always uses Spotify's bridge lyrics.
     /// - Explicit online choice uses that online source (aligned to Spotify's timestamps).
-    /// - In `Auto` mode, prefers a matching online source when it has real word/syllable timing
-    ///   or includes intro lyrics that Spotify skipped (aligned to Spotify's exact timing);
-    ///   otherwise uses Spotify's bridge lyrics.
+    /// - In `Auto` mode, ranks Spotify's bridge record directly against all online candidates
+    ///   using `rank_lyrics` (Spotify wins ties; an online source beats Spotify when it scores
+    ///   higher under the ranking rules, e.g. real word timing or higher accuracy, or when it
+    ///   includes intro lyrics that Spotify skipped).
     pub fn bridge_lyrics(
         &self,
         media: &MediaState,
         choice: Option<LyricsSource>,
     ) -> Option<Arc<TrackLyrics>> {
         let track = self.matching_bridge_track(media)?;
-        let built = self.build_bridge_lyrics(track)?;
+        let built = self.build_bridge_lyrics(Arc::clone(&track))?;
         if choice == Some(LyricsSource::Spotify) {
             return Some(built);
         }
 
         let key = media.track_key();
+        let duration_sec = (media.duration_ms > 0).then(|| media.duration_ms as f64 / 1000.0);
+        let spotify_record = LyricsRecord {
+            track_name: Some(track.title.clone()),
+            artist_name: Some(track.artist.clone()),
+            source: LyricsSource::Spotify,
+            ..track.record.clone()
+        };
+
         let prefer_online = self.lyrics_cache.lock().ok().is_some_and(|cache| {
             cache.get(&key).is_some_and(|song| match choice {
                 Some(wanted) => song.options.iter().any(|(r, _)| r.source == wanted),
-                None => song.options.first().is_some_and(|(_, raw_lines)| {
-                    let word_timed = raw_lines.iter().any(|l| !l.words.is_empty());
-                    let mut aligned = raw_lines.clone();
-                    align_lyrics_to_reference(&mut aligned, &built.lines);
-                    let matches_spotify = same_timing(&aligned, &built.lines);
-                    let fixes_intro = has_missing_intro(&aligned, &built.lines);
-                    matches_spotify && (word_timed || fixes_intro)
-                }),
+                None => {
+                    if song.options.is_empty() {
+                        return false;
+                    }
+                    let mut all_records = Vec::with_capacity(song.options.len() + 1);
+                    all_records.push(spotify_record);
+                    all_records.extend(song.options.iter().map(|(r, _)| r.clone()));
+                    let ranked = rank_lyrics(&media.title, &media.artist, all_records, duration_sec);
+                    if let Some((winner_rec, winner_lines)) = ranked.first() {
+                        if winner_rec.source != LyricsSource::Spotify {
+                            let mut aligned = winner_lines.clone();
+                            align_lyrics_to_reference(&mut aligned, &built.lines);
+                            if same_timing(&aligned, &built.lines) {
+                                return true;
+                            }
+                        }
+                    }
+                    // Also prefer the top online source if it fixes an intro Spotify skipped.
+                    song.options.first().is_some_and(|(_, raw_lines)| {
+                        let mut aligned = raw_lines.clone();
+                        align_lyrics_to_reference(&mut aligned, &built.lines);
+                        same_timing(&aligned, &built.lines)
+                            && has_missing_intro(&aligned, &built.lines)
+                    })
+                }
             })
         });
         (!prefer_online).then_some(built)
