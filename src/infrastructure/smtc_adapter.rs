@@ -382,7 +382,10 @@ fn read_and_decode_album_art(
         MAX_ART_BYTES
     };
 
-    let input_stream: IInputStream = stream.cast().ok()?;
+    let input_stream: IInputStream = stream
+        .GetInputStreamAt(0)
+        .or_else(|_| stream.cast())
+        .ok()?;
     let reader = DataReader::CreateDataReader(&input_stream).ok()?;
     let mut bytes = Vec::with_capacity(expected.min(256 * 1024));
     while bytes.len() < expected {

@@ -23,8 +23,15 @@
   };
   const send = () => payload && post("/lyrics", payload);
 
-  const resolveArtUrl = (meta) => {
-    const raw = meta?.image_xlarge_url || meta?.image_large_url || meta?.image_url || "";
+  const resolveArtUrl = (item) => {
+    const meta = item?.metadata;
+    const raw =
+      meta?.image_xlarge_url ||
+      meta?.image_large_url ||
+      meta?.image_url ||
+      meta?.image_small_url ||
+      item?.images?.[0]?.url ||
+      "";
     if (typeof raw !== "string" || !raw) return undefined;
     if (raw.startsWith("spotify:image:")) {
       return `https://i.scdn.co/image/${raw.slice("spotify:image:".length)}`;
@@ -47,7 +54,7 @@
         artist: item.metadata.artist_name,
         positionMs: pos,
         isPlaying: playing,
-        artUrl: resolveArtUrl(item.metadata),
+        artUrl: resolveArtUrl(item),
       }));
     } catch {}
   };

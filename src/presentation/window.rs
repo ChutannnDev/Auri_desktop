@@ -1195,6 +1195,42 @@ where
                                             choice,
                                             song_start: true,
                                         });
+                                        // If SMTC had no cover art on track start, fetch asynchronously
+                                        // (Spotify CDN / iTunes Search) without stalling media polling.
+                                        if m_arc.album_art.is_none() {
+                                            let svc_art = Arc::clone(&svc);
+                                            let st_art = Arc::clone(&st);
+                                            let m_art = Arc::clone(&m_arc);
+                                            let key_art = last_track_key.clone();
+                                            std::thread::spawn(move || {
+                                                if let Some(art) =
+                                                    svc_art.fetch_fallback_album_art(&m_art)
+                                                {
+                                                    let mut updated = false;
+                                                    {
+                                                        let mut g = st_art.lock().unwrap();
+                                                        if g.track_key == key_art {
+                                                            if let Some(cur) = g.media.as_mut() {
+                                                                if cur.album_art.is_none() {
+                                                                    Arc::make_mut(cur).album_art =
+                                                                        Some(art);
+                                                                    g.dirty = true;
+                                                                    updated = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if updated {
+                                                        let _ = PostMessageW(
+                                                            HWND(hwnd_raw as *mut std::ffi::c_void),
+                                                            WM_APP_WAKE,
+                                                            WPARAM(0),
+                                                            LPARAM(0),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
                                     } else if last_choice != choice {
                                         // Already fetched: swap without a loading state.
                                         last_choice = choice;

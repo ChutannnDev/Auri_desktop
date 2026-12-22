@@ -4,7 +4,7 @@ use crate::domain::lrc::{
 };
 use crate::domain::matching::{
     align_lyrics_to_reference, clean_media_metadata, drop_other_versions, has_missing_intro,
-    match_track, rank_lyrics, same_timing,
+    match_track, rank_lyrics, same_timing, search_query_parts,
 };
 use crate::domain::{
     AlbumArt, AppSettings, BridgeTrack, LyricLine, LyricWord, LyricsBridgePort, LyricsProviderPort,
@@ -51,8 +51,8 @@ pub struct AppServices<
     lyrics_cache: Mutex<HashMap<String, SongLyrics>>,
     /// Keeps other players' lyrics moving when they report a frozen position.
     stall_clock: Mutex<StallClock>,
-    /// Fallback Spotify CDN album art cached by URL when Windows SMTC omits the thumbnail.
-    art_url_cache: Mutex<Option<(String, Option<Arc<AlbumArt>>)>>,
+    /// Fallback album art cached by `track_key` (from Spotify CDN or iTunes Search API).
+    art_cache: Mutex<HashMap<String, Arc<AlbumArt>>>,
     started: Instant,
 }
 
@@ -82,7 +82,7 @@ impl<
             bridge_cache: Mutex::new(None),
             lyrics_cache: Mutex::new(HashMap::new()),
             stall_clock: Mutex::new(StallClock::default()),
-            art_url_cache: Mutex::new(None),
+            art_cache: Mutex::new(HashMap::new()),
             started: Instant::now(),
         }
     }
@@ -111,6 +111,11 @@ impl<
                 self.follow_spotify_clock(media);
             } else {
                 self.tidy_other_player(media);
+            }
+            if media.album_art.is_none() {
+                if let Some(cached) = self.cached_fallback_art(&media.track_key()) {
+                    media.album_art = Some(cached);
+                }
             }
         }
         Ok(media)
@@ -148,8 +153,8 @@ impl<
         if same_track {
             // Album cover never expires while on the same track (even when Spotify is backgrounded).
             if media.album_art.is_none() {
-                if let Some(url) = clock.art_url.as_deref() {
-                    media.album_art = self.fetch_cached_art_url(url);
+                if let Some(cached) = self.cached_fallback_art(&media.track_key()) {
+                    media.album_art = Some(cached);
                 }
             }
             if let Some(position_ms) = clock.position_after(age_ms) {
@@ -163,35 +168,122 @@ impl<
         }
     }
 
-    fn fetch_cached_art_url(&self, url: &str) -> Option<Arc<AlbumArt>> {
-        if !url.starts_with("https://i.scdn.co/") {
+    fn cached_fallback_art(&self, track_key: &str) -> Option<Arc<AlbumArt>> {
+        self.art_cache.lock().ok()?.get(track_key).map(Arc::clone)
+    }
+
+    fn is_trusted_art_url(url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        let host = rest.split('/').next().unwrap_or("");
+        host.ends_with(".scdn.co")
+            || host.ends_with(".spotifycdn.com")
+            || host.ends_with(".mzstatic.com")
+    }
+
+    fn download_art_url(url: &str) -> Option<Arc<AlbumArt>> {
+        if !Self::is_trusted_art_url(url) {
             return None;
         }
-        if let Ok(guard) = self.art_url_cache.lock() {
-            if let Some((cached_url, Some(art))) = guard.as_ref() {
-                if cached_url == url {
-                    return Some(Arc::clone(art));
-                }
-            }
-        }
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(3))
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(4))
             .build();
-        let art = agent.get(url).call().ok().and_then(|resp| {
+        agent.get(url).call().ok().and_then(|resp| {
             let mut bytes = Vec::new();
             resp.into_reader()
-                .take(4 * 1024 * 1024)
+                .take(6 * 1024 * 1024)
                 .read_to_end(&mut bytes)
                 .ok()?;
             decode_album_art_bytes(&bytes)
-        });
-        if let Some(ref loaded) = art {
-            if let Ok(mut guard) = self.art_url_cache.lock() {
-                *guard = Some((url.to_string(), Some(Arc::clone(loaded))));
+        })
+    }
+
+    /// Background fallback cover art fetcher when Windows SMTC omits the thumbnail:
+    /// tries Spotify bridge's `artUrl` first, then the free iTunes Search API.
+    pub fn fetch_fallback_album_art(&self, media: &MediaState) -> Option<Arc<AlbumArt>> {
+        let key = media.track_key();
+        if let Some(cached) = self.cached_fallback_art(&key) {
+            return Some(cached);
+        }
+
+        // 1. Direct Spotify CDN URL from Spicetify bridge (if available for this track).
+        if is_spotify(media) {
+            if let Some((clock, _)) = self.bridge.clock() {
+                let same_track = match_track(
+                    (&media.title, &media.artist, None),
+                    (&clock.title, &clock.artist, 0.0),
+                )
+                .is_some_and(|(name_rank, _)| name_rank == 0);
+                if same_track {
+                    if let Some(url) = clock.art_url.as_deref() {
+                        if let Some(art) = Self::download_art_url(url) {
+                            if let Ok(mut guard) = self.art_cache.lock() {
+                                guard.insert(key, Arc::clone(&art));
+                            }
+                            return Some(art);
+                        }
+                    }
+                }
             }
         }
-        art
+
+        // 2. Universal free fallback: iTunes Search API (works for Spotify, YouTube, and local MP3s).
+        let (clean_title, clean_artist) = search_query_parts(&media.title, &media.artist);
+        let term = format!("{clean_artist} {clean_title}").trim().to_string();
+        if term.is_empty() {
+            return None;
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(4))
+            .build();
+        let val: serde_json::Value = agent
+            .get("https://itunes.apple.com/search")
+            .query("term", &term)
+            .query("media", "music")
+            .query("entity", "song")
+            .query("limit", "5")
+            .call()
+            .ok()?
+            .into_json()
+            .ok()?;
+
+        let results = val.get("results")?.as_array()?;
+        let duration_sec = (media.duration_ms > 0).then(|| media.duration_ms as f64 / 1000.0);
+        let best_url = results
+            .iter()
+            .filter_map(|item| {
+                let title = item.get("trackName")?.as_str()?;
+                let artist = item.get("artistName")?.as_str()?;
+                let dur = item
+                    .get("trackTimeMillis")
+                    .and_then(|v| v.as_f64())
+                    .map(|ms| ms / 1000.0)
+                    .unwrap_or(0.0);
+                let url = item.get("artworkUrl100")?.as_str()?;
+                let score = match_track((&media.title, &media.artist, duration_sec), (title, artist, dur))?;
+                Some((score, url))
+            })
+            .min_by_key(|(score, _)| *score)
+            .map(|(_, url)| url.replace("100x100bb", "300x300bb"))
+            .or_else(|| {
+                // If duration differed (e.g. YouTube MV), accept the first matching title/artist result.
+                results.iter().find_map(|item| {
+                    let title = item.get("trackName")?.as_str()?;
+                    let artist = item.get("artistName")?.as_str()?;
+                    let url = item.get("artworkUrl100")?.as_str()?;
+                    match_track((&media.title, &media.artist, None), (title, artist, 0.0))?;
+                    Some(url.replace("100x100bb", "300x300bb"))
+                })
+            })?;
+
+        let art = Self::download_art_url(&best_url)?;
+        if let Ok(mut guard) = self.art_cache.lock() {
+            guard.insert(key, Arc::clone(&art));
+        }
+        Some(art)
     }
 
     /// Registers a wake callback fired immediately when Spotify pushes a new position or lyrics.
