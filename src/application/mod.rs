@@ -209,7 +209,7 @@ impl<
             return Some(cached);
         }
 
-        // 1. Direct Spotify CDN URL from Spicetify bridge (if available for this track).
+        // Try Spotify CDN URL from Spicetify bridge first.
         if is_spotify(media) {
             if let Some((clock, _)) = self.bridge.clock() {
                 let same_track = match_track(
@@ -230,7 +230,7 @@ impl<
             }
         }
 
-        // 2. Universal free fallback: iTunes Search API (works for Spotify, YouTube, and local MP3s).
+        // Fallback to iTunes Search API when SMTC and bridge have no cover art.
         let (clean_title, clean_artist) = search_query_parts(&media.title, &media.artist);
         let term = format!("{clean_artist} {clean_title}").trim().to_string();
         if term.is_empty() {

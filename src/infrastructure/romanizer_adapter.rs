@@ -6,9 +6,7 @@ use pinyin::ToPinyin;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-// ---------------------------------------------------------------------------
-// Korean (Revised Romanization with phonological assimilation rules)
-// ---------------------------------------------------------------------------
+// Korean (Revised Romanization with phonological assimilation)
 
 const KR_INITIALS: [&str; 19] = [
     "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p",
@@ -70,7 +68,7 @@ fn assimilate_korean_word(syls: &mut [HangulSyllable]) {
         let next_init = syls[i + 1].init;
         let next_med = syls[i + 1].med;
 
-        // 1. Liaison (연음) & palatalization (구개음화) before silent ㅇ (11)
+        // Liaison (연음) & palatalization (구개음화) before silent ㅇ (11)
         if next_init == 11 {
             match fin {
                 // ㅎ drops before vowel (좋아 -> joa)
@@ -196,7 +194,7 @@ fn assimilate_korean_word(syls: &mut [HangulSyllable]) {
             continue;
         }
 
-        // 2. Aspiration (거센소리되기): ㅎ/ㄶ/ㅀ + ㄱ/ㄷ/ㅂ/ㅈ -> ㅋ/ㅌ/ㅍ/ㅊ
+        // Aspiration (거센소리되기): ㅎ/ㄶ/ㅀ + ㄱ/ㄷ/ㅂ/ㅈ -> ㅋ/ㅌ/ㅍ/ㅊ
         if matches!(fin, 27 | 6 | 15) && matches!(next_init, 0 | 3 | 7 | 12) {
             syls[i].fin = match fin {
                 6 => 4,
@@ -250,7 +248,7 @@ fn assimilate_korean_word(syls: &mut [HangulSyllable]) {
             }
         }
 
-        // 3. Double-final coda reduction before consonants
+        // Double-final coda reduction before consonants
         let reduced_fin = match fin {
             3 => 1,
             5 | 6 => 4,
@@ -268,7 +266,7 @@ fn assimilate_korean_word(syls: &mut [HangulSyllable]) {
         };
         syls[i].fin = reduced_fin;
 
-        // 4. Nasalization (비음화)
+        // Nasalization (비음화)
         if matches!(next_init, 2 | 6) {
             match reduced_fin {
                 1 | 2 | 24 => {
@@ -308,7 +306,7 @@ fn assimilate_korean_word(syls: &mut [HangulSyllable]) {
             }
         }
 
-        // 5. Liquidization (유음화) & ㄹ+ㄹ -> ll
+        // Liquidization (유음화) & ㄹ+ㄹ -> ll
         if reduced_fin == 4 && next_init == 5 {
             syls[i].fin = 8; // 원래 -> wollae, 연락 -> yeollak
             syls[i + 1].init_as_l = true;
@@ -327,7 +325,6 @@ pub fn romanize_korean(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         if decompose_hangul(chars[i]).is_some() {
-            let start = i;
             let mut syls = Vec::new();
             while i < chars.len() {
                 if let Some(s) = decompose_hangul(chars[i]) {
@@ -341,7 +338,6 @@ pub fn romanize_korean(text: &str) -> String {
             for s in syls {
                 out.push_str(&render_syllable(s));
             }
-            let _ = start;
         } else {
             out.push(chars[i]);
             i += 1;
@@ -411,9 +407,7 @@ fn romanize_korean_pieces(pieces: &[(&str, bool)]) -> Option<Vec<String>> {
     any_changed.then_some(out)
 }
 
-// ---------------------------------------------------------------------------
-// Chinese (Pinyin with lyric polyphone / 多音字 disambiguation)
-// ---------------------------------------------------------------------------
+// Chinese (Pinyin with lyric polyphone disambiguation)
 
 /// Multi-character Chinese lyric words where single-char `to_pinyin()` often picks
 /// the wrong polyphone reading. Ordered longest-match-first at lookup time.
@@ -562,13 +556,16 @@ fn map_chinese_chars(chars: &[char]) -> Vec<Option<&'static str>> {
     let mut i = 0;
     while i < chars.len() {
         let mut matched_len = 0;
+        let rem = &chars[i..];
         for &(word, readings) in ZH_POLYPHONE_WORDS {
-            let wchars: Vec<char> = word.chars().collect();
-            if wchars.len() <= chars.len() - i && chars[i..i + wchars.len()] == wchars[..] {
+            let len = readings.len();
+            if len <= rem.len()
+                && rem.iter().copied().zip(word.chars()).all(|(a, b)| a == b)
+            {
                 for (k, &r) in readings.iter().enumerate() {
                     mapped[i + k] = Some(r);
                 }
-                matched_len = wchars.len();
+                matched_len = len;
                 break;
             }
         }
@@ -655,9 +652,7 @@ fn romanize_chinese_pieces(pieces: &[(&str, bool)]) -> Option<Vec<String>> {
     Some(out)
 }
 
-// ---------------------------------------------------------------------------
-// Japanese (Lindera MeCab + IPADIC morphological analyzer -> Hepburn Romaji)
-// ---------------------------------------------------------------------------
+// Japanese (Lindera MeCab + IPADIC -> Hepburn Romaji)
 
 fn ja_segmenter() -> Option<&'static Segmenter> {
     static SEG: OnceLock<Option<Segmenter>> = OnceLock::new();
@@ -1010,10 +1005,6 @@ pub fn romanize_japanese(text: &str) -> String {
         .replace(" 、", ",")
         .replace(" 。", ".")
 }
-
-// ---------------------------------------------------------------------------
-// Adapter
-// ---------------------------------------------------------------------------
 
 pub struct OfflineRomanizerAdapter;
 

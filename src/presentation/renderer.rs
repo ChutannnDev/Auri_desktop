@@ -967,7 +967,7 @@ impl IslandRenderer {
                     };
                     let line_right = word_left + (word_right - word_left) * eased;
 
-                    // 1. Already-sung words on the current line (settled, crisp)
+                    // Already-sung words on the current line
                     if word_left > rect.left + 0.5 {
                         let prefix_clip = D2D_RECT_F {
                             left: rect.left,
@@ -981,7 +981,7 @@ impl IslandRenderer {
                         self.dc_rt.PopAxisAlignedClip();
                     }
 
-                    // 2. Currently singing word
+                    // Currently singing word
                     let active_right = if effect == KaraokeEffect::Highlight {
                         word_right
                     } else {
@@ -1149,7 +1149,7 @@ impl IslandRenderer {
                     let cy = (bounds.top + bounds.bottom) * 0.5;
                     let diag = w.hypot(h);
 
-                    // 1. Lively counter-rotating blurred album-art mesh (or deep tinted base)
+                    // Counter-rotating blurred album-art mesh (or tinted base)
                     if let Some(bg_bmp) = &self.cached_bg_bmp {
                         let rot_around = |angle: f32, cx: f32, cy: f32| -> Matrix3x2 {
                             let (sin_a, cos_a) = angle.sin_cos();
@@ -1208,7 +1208,7 @@ impl IslandRenderer {
                         );
                     }
 
-                    // 2. Three luminous drifting aurora orbs (always visibly alive)
+                    // Drifting aurora orbs
                     let (p0r, p0g, p0b) = palette[0];
                     let (p1r, p1g, p1b) = palette[1];
                     let orbs = [
@@ -1279,7 +1279,7 @@ impl IslandRenderer {
                         }
                     }
 
-                    // 3. Soft liquid-glass silk shimmer sweeping across the surface
+                    // Diagonal silk shimmer sweep
                     let phase = (t * 0.24).fract();
                     let sweep_x = bounds.left - w * 0.35 + (w * 1.70) * phase;
                     let shimmer_stops = [
@@ -2169,7 +2169,7 @@ impl IslandRenderer {
         accent: D2D1_COLOR_F,
     ) {
         unsafe {
-            // 1. Far-left Romaji mode icon button (28x28 hit target)
+            // Far-left Romaji mode icon button (28x28 hit target)
             // Original: 文 (goresan/script), Romaji: A (huruf), Both: 文A (goresan + huruf)
             let ly_cx = body_left + 38.0 * s;
             let ly_hov = hovered == Some(UiAction::CycleRomaji);
@@ -2205,7 +2205,7 @@ impl IslandRenderer {
                 action: UiAction::CycleRomaji,
             });
 
-            // 2. Prev (double left triangles like Screenshot 1)
+            // Prev button
             let prev_cx = body_left + 106.0 * s;
             let prev_hov = hovered == Some(UiAction::Prev);
             self.draw_control_hover_bg(prev_cx, cy, 14.0 * s, prev_hov, false, accent);
@@ -2234,7 +2234,7 @@ impl IslandRenderer {
                 action: UiAction::Prev,
             });
 
-            // 3. Play / Pause (clean white vector icon like Screenshot 1)
+            // Play / Pause button
             let play_cx = body_left + 156.0 * s;
             let play_hov = hovered == Some(UiAction::TogglePlay);
             self.draw_control_hover_bg(play_cx, cy, 15.0 * s, play_hov, false, accent);
@@ -2282,7 +2282,7 @@ impl IslandRenderer {
                 action: UiAction::TogglePlay,
             });
 
-            // 4. Next (double right triangles)
+            // Next button
             let next_cx = body_left + 206.0 * s;
             let next_hov = hovered == Some(UiAction::Next);
             self.draw_control_hover_bg(next_cx, cy, 14.0 * s, next_hov, false, accent);
@@ -3144,16 +3144,21 @@ impl IslandRenderer {
                                     },
                                     rgba(1.0, 1.0, 1.0, 0.72),
                                 );
-                            } else if let Some(line) = {
+                            } else if let Some((line, is_interlude)) = {
                                 let interlude = interlude_line(&snap.lyrics.lines, effective_ms);
-                                interlude.or_else(|| active_idx.map(|i| snap.lyrics.lines[i].clone()))
+                                interlude
+                                    .map(|l| (std::borrow::Cow::Owned(l), true))
+                                    .or_else(|| {
+                                        active_idx.map(|i| {
+                                            (std::borrow::Cow::Borrowed(&snap.lyrics.lines[i]), false)
+                                        })
+                                    })
                             } {
                                 let has_rom = line.romanized_text.is_some();
                                 let mode = snap.settings.romaji_mode;
                                 let font_key = snap.settings.lyrics_font_px
                                     + if is_karaoke_pill { 1000 } else { 0 };
                                 let raw_t = (1.0 - snap.lyric_slide_px / 26.0).clamp(0.0, 1.0);
-                                // Silky cubic-out rise + scale-up from the small Next preview
                                 let ease = 1.0 - (1.0 - raw_t).powi(3);
                                 let pill_enter_alpha = 0.36 + 0.64 * ease;
                                 let pill_slide = (1.0 - ease) * (if is_karaoke_pill { 16.0 } else { 10.0 }) * s;
@@ -3162,7 +3167,6 @@ impl IslandRenderer {
                                 } else {
                                     0.92 + 0.08 * ease
                                 };
-                                let is_interlude = interlude_line(&snap.lyrics.lines, effective_ms).is_some();
                                 let next_line = if is_karaoke_pill {
                                     let next_idx = if is_interlude {
                                         active_idx.map(|i| i + 1).unwrap_or(0)

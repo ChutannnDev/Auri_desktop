@@ -162,14 +162,6 @@ pub enum BgEffect {
 }
 
 impl BgEffect {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Animated => Self::Ambient,
-            Self::Ambient => Self::Solid,
-            Self::Solid => Self::Animated,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Animated => "Animated",
@@ -191,17 +183,6 @@ pub enum KaraokeEffect {
 }
 
 impl KaraokeEffect {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Glow => Self::Bounce,
-            Self::Bounce => Self::Sweep,
-            Self::Sweep => Self::Highlight,
-            Self::Highlight => Self::LineFocus,
-            Self::LineFocus => Self::Fade,
-            Self::Fade => Self::Glow,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Glow => "Glow",
@@ -223,14 +204,6 @@ pub enum PlayerLayout {
 }
 
 impl PlayerLayout {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::SideBySide => Self::Classic,
-            Self::Classic => Self::LyricsBar,
-            Self::LyricsBar => Self::SideBySide,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::SideBySide => "Side by side",
@@ -249,14 +222,6 @@ pub enum PillStyle {
 }
 
 impl PillStyle {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Lyrics => Self::Karaoke,
-            Self::Karaoke => Self::MinimalArt,
-            Self::MinimalArt => Self::Lyrics,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Lyrics => "Lyrics",
@@ -570,22 +535,6 @@ impl AppSettings {
         }
     }
 
-    /// Remembers the source after `shown` for this song. Does nothing without an alternative.
-    pub fn choose_next_lyrics_source(
-        &mut self,
-        track_key: &str,
-        shown: Option<LyricsSource>,
-        available: &[LyricsSource],
-    ) {
-        let at = available.iter().position(|s| Some(*s) == shown);
-        let next = at.map_or(0, |i| (i + 1) % available.len().max(1));
-        if let Some(&source) = available.get(next) {
-            if !track_key.is_empty() && Some(source) != shown {
-                self.lyrics_choices.insert(track_key.to_string(), source);
-            }
-        }
-    }
-
     pub fn effective_offset_ms(&self, track_key: &str) -> i64 {
         let per_song = if track_key.is_empty() {
             0
@@ -842,22 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn cycles_and_saves_the_lyrics_source_per_song() {
-        use LyricsSource::{Kugou, Netease, Spotify};
-        let mut settings = AppSettings::default();
-        let available = [Kugou, Netease, Spotify];
-        settings.choose_next_lyrics_source("A::B", Some(Kugou), &available);
-        assert_eq!(settings.lyrics_choices["A::B"], Netease);
-        settings.choose_next_lyrics_source("A::B", Some(Spotify), &available);
-        assert_eq!(settings.lyrics_choices["A::B"], Kugou);
-        // No alternative: nothing is saved.
-        settings.choose_next_lyrics_source("C::D", Some(Kugou), &[Kugou]);
-        settings.choose_next_lyrics_source("C::D", None, &[]);
-        assert!(!settings.lyrics_choices.contains_key("C::D"));
-
-        let saved = serde_json::to_string(&settings).unwrap();
-        assert_eq!(AppSettings::from_json_str(&saved), settings);
-        // A source this version does not know must not wipe the other settings.
+    fn unknown_lyrics_choice_keeps_other_settings() {
         let unknown = r#"{"opacity_pct":84,"lyrics_choices":{"A::B":"Future"}}"#;
         let loaded = AppSettings::from_json_str(unknown);
         assert_eq!(loaded.opacity_pct, 84);
