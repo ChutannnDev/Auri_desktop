@@ -4,7 +4,10 @@ use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use pinyin::ToPinyin;
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // Korean (Revised Romanization with phonological assimilation)
 
@@ -652,15 +655,178 @@ fn romanize_chinese_pieces(pieces: &[(&str, bool)]) -> Option<Vec<String>> {
     Some(out)
 }
 
-// Japanese (Lindera MeCab + IPADIC -> Hepburn Romaji)
+// Japanese (Lindera MeCab + on-demand IPADIC -> Hepburn Romaji)
 
-fn ja_segmenter() -> Option<&'static Segmenter> {
-    static SEG: OnceLock<Option<Segmenter>> = OnceLock::new();
-    SEG.get_or_init(|| {
-        let dict = load_dictionary("embedded://ipadic").ok()?;
-        Some(Segmenter::new(Mode::Normal, dict, None))
-    })
-    .as_ref()
+const IPADIC_URL: &str =
+    "https://github.com/lindera/lindera/releases/download/v7.4.2/lindera-ipadic-7.4.2.zip";
+const IPADIC_DIR_NAME: &str = "ipadic-7.4.2";
+const IPADIC_MAX_ZIP_BYTES: usize = 32 * 1024 * 1024;
+const IPADIC_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn ipadic_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("Auri").join("dict").join(IPADIC_DIR_NAME)
+}
+
+fn ipadic_ready(dir: &Path) -> bool {
+    dir.join("dict.trie").is_file()
+        && dir.join("char_def.bin").is_file()
+        && dir.join("metadata.json").is_file()
+}
+
+/// Extracts stored (method 0) or deflate-compressed (method 8) files from a ZIP archive
+/// into `out_dir` using only filenames (flat extraction, preventing path traversal).
+fn extract_zip_flat(zip_bytes: &[u8], out_dir: &Path) -> Result<(), String> {
+    // Locate End of Central Directory (PK\x05\x06) scanning backwards from the end.
+    let min_eocd = zip_bytes.len().saturating_sub(65_557);
+    let eocd_pos = (min_eocd..=zip_bytes.len().saturating_sub(22))
+        .rev()
+        .find(|&p| &zip_bytes[p..p + 4] == b"PK\x05\x06")
+        .ok_or_else(|| "invalid zip: EOCD not found".to_string())?;
+
+    let read_u16 = |o: usize| u16::from_le_bytes([zip_bytes[o], zip_bytes[o + 1]]);
+    let read_u32 = |o: usize| {
+        u32::from_le_bytes([
+            zip_bytes[o],
+            zip_bytes[o + 1],
+            zip_bytes[o + 2],
+            zip_bytes[o + 3],
+        ])
+    };
+
+    let cd_entries = read_u16(eocd_pos + 10) as usize;
+    let mut cd_off = read_u32(eocd_pos + 16) as usize;
+
+    for _ in 0..cd_entries {
+        if cd_off + 46 > zip_bytes.len() || &zip_bytes[cd_off..cd_off + 4] != b"PK\x01\x02" {
+            return Err("invalid zip: bad central directory entry".to_string());
+        }
+        let method = read_u16(cd_off + 10);
+        let comp_size = read_u32(cd_off + 20) as usize;
+        let name_len = read_u16(cd_off + 28) as usize;
+        let extra_len = read_u16(cd_off + 30) as usize;
+        let comment_len = read_u16(cd_off + 32) as usize;
+        let local_off = read_u32(cd_off + 42) as usize;
+
+        let name_end = cd_off + 46 + name_len;
+        if name_end > zip_bytes.len() {
+            return Err("invalid zip: truncated filename".to_string());
+        }
+        let entry_name = String::from_utf8_lossy(&zip_bytes[cd_off + 46..name_end]);
+        cd_off = name_end + extra_len + comment_len;
+
+        if entry_name.ends_with('/') || entry_name.ends_with('\\') {
+            continue;
+        }
+        let Some(file_name) = Path::new(entry_name.as_ref()).file_name() else {
+            continue;
+        };
+
+        if local_off + 30 > zip_bytes.len() || &zip_bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+            return Err("invalid zip: bad local header".to_string());
+        }
+        let lh_name_len = read_u16(local_off + 26) as usize;
+        let lh_extra_len = read_u16(local_off + 28) as usize;
+        let data_start = local_off + 30 + lh_name_len + lh_extra_len;
+        let data_end = data_start + comp_size;
+        if data_end > zip_bytes.len() {
+            return Err("invalid zip: truncated entry data".to_string());
+        }
+        let raw = &zip_bytes[data_start..data_end];
+        let content = match method {
+            0 => raw.to_vec(),
+            8 => miniz_oxide::inflate::decompress_to_vec(raw)
+                .map_err(|e| format!("zip inflate failed: {e:?}"))?,
+            other => return Err(format!("unsupported zip compression method: {other}")),
+        };
+        std::fs::write(out_dir.join(file_name), content)
+            .map_err(|e| format!("write dict file failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn download_and_extract_ipadic(dir: &Path) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent("Auri/1.1")
+        .build();
+    let resp = agent
+        .get(IPADIC_URL)
+        .call()
+        .map_err(|e| format!("IPADIC download failed: {e}"))?;
+
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take((IPADIC_MAX_ZIP_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("IPADIC read failed: {e}"))?;
+    if bytes.is_empty() || bytes.len() > IPADIC_MAX_ZIP_BYTES {
+        return Err("IPADIC archive size invalid".to_string());
+    }
+
+    let tmp_dir = dir.with_extension("tmp");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create tmp dir failed: {e}"))?;
+
+    if let Err(err) = extract_zip_flat(&bytes, &tmp_dir) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
+    if !ipadic_ready(&tmp_dir) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err("IPADIC archive missing required dictionary files".to_string());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::rename(&tmp_dir, dir).map_err(|e| format!("finalize dict dir failed: {e}"))?;
+    Ok(())
+}
+
+struct JaSegmenterCache {
+    seg: Option<Arc<Segmenter>>,
+    last_failed: Option<Instant>,
+}
+
+fn ja_segmenter() -> Option<Arc<Segmenter>> {
+    static CACHE: Mutex<JaSegmenterCache> = Mutex::new(JaSegmenterCache {
+        seg: None,
+        last_failed: None,
+    });
+    let mut guard = CACHE.lock().ok()?;
+    if let Some(seg) = &guard.seg {
+        return Some(Arc::clone(seg));
+    }
+    if guard
+        .last_failed
+        .is_some_and(|t| t.elapsed() < IPADIC_RETRY_COOLDOWN)
+    {
+        return None;
+    }
+
+    let dir = ipadic_dir();
+    if !ipadic_ready(&dir) {
+        if let Err(err) = download_and_extract_ipadic(&dir) {
+            crate::infrastructure::error_log::log_error(&err);
+            guard.last_failed = Some(Instant::now());
+            return None;
+        }
+    }
+
+    match dir.to_str().and_then(|p| load_dictionary(p).ok()) {
+        Some(dict) => {
+            let seg = Arc::new(Segmenter::new(Mode::Normal, dict, None));
+            guard.seg = Some(Arc::clone(&seg));
+            guard.last_failed = None;
+            Some(seg)
+        }
+        None => {
+            guard.last_failed = Some(Instant::now());
+            None
+        }
+    }
 }
 
 fn hiragana_to_katakana(s: &str) -> String {
@@ -942,7 +1108,7 @@ fn should_attach_to_prev(
 
 pub fn romanize_japanese(text: &str) -> String {
     let Some(segmenter) = ja_segmenter() else {
-        return text.to_string();
+        return katakana_to_hepburn(&hiragana_to_katakana(text));
     };
     let Ok(mut tokens) = segmenter.segment(Cow::Borrowed(text)) else {
         return text.to_string();
