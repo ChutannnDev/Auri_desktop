@@ -153,6 +153,7 @@ enum SettingsAction {
     SetLyricsSource(Option<LyricsSource>),
     SetSourceSpotify,
     SetSourceAny,
+    InfoTip(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +183,7 @@ pub struct SettingsSharedState {
 
 pub struct SettingsCallbacks {
     pub save_settings: Box<dyn Fn(&AppSettings)>,
-    pub apply_startup: Box<dyn Fn(bool)>,
+    pub apply_startup: Box<dyn Fn(StartupMode)>,
 }
 
 struct SettingsWinController {
@@ -200,7 +201,7 @@ struct SettingsWinController {
     sliders: Vec<SliderHit>,
     scale: f32,
     _d2d: ID2D1Factory,
-    _dw: IDWriteFactory,
+    dw: IDWriteFactory,
     dc_rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     fmt_title: IDWriteTextFormat,
@@ -390,7 +391,7 @@ pub fn open_or_focus_settings(
                 sliders: Vec::new(),
                 scale: s,
                 _d2d: d2d,
-                _dw: dw,
+                dw,
                 dc_rt,
                 brush,
                 fmt_title,
@@ -960,7 +961,13 @@ impl SettingsWinController {
 
             match self.tab {
                 SettingsTab::Behavior => {
-                    self.draw_row_label(cl, y, cr - 160.0 * s, "Startup");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 160.0 * s,
+                        "Startup",
+                        "Controls when Auri launches automatically.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 154.0 * s,
@@ -975,7 +982,13 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 120.0 * s, "Expand trigger");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 120.0 * s,
+                        "Expand trigger",
+                        "Sets how the closed pill opens.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 110.0 * s,
@@ -990,7 +1003,13 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 90.0 * s, "Hide when nothing plays");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 90.0 * s,
+                        "Hide when nothing plays",
+                        "Hides the island when no media plays.",
+                    );
                     self.draw_pill_btn(
                         D2D_RECT_F {
                             left: cr - 72.0 * s,
@@ -1005,7 +1024,13 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 110.0 * s, "Click-through (Ctrl+Alt+L)");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 110.0 * s,
+                        "Click-through (Ctrl+Alt+L)",
+                        "Lets mouse clicks pass through the island.",
+                    );
                     self.draw_pill_btn(
                         D2D_RECT_F {
                             left: cr - 92.0 * s,
@@ -1036,7 +1061,13 @@ impl SettingsWinController {
                     let a_row_h = 38.0 * s;
                     let (mon, mon_count) = get_monitor(settings.monitor_index);
                     let mon_idx_clamped = settings.monitor_index.min(mon_count.saturating_sub(1));
-                    self.draw_row_label(cl, y, cr - 150.0 * s, "Monitor");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 150.0 * s,
+                        "Monitor",
+                        "Selects which monitor displays the island.",
+                    );
                     self.draw_stepper(
                         cr,
                         y,
@@ -1047,7 +1078,13 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 140.0 * s, "Position");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 140.0 * s,
+                        "Position",
+                        "Changes where the island sits on screen.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 134.0 * s,
@@ -1067,6 +1104,7 @@ impl SettingsWinController {
                         cr,
                         y,
                         "Island size",
+                        "Adjusts the overall size of the island.",
                         settings.island_scale_pct,
                         SCALE_MIN_PCT,
                         SCALE_MAX_PCT,
@@ -1083,6 +1121,7 @@ impl SettingsWinController {
                         cr,
                         y,
                         "Opacity",
+                        "Adjusts the island background transparency.",
                         settings.opacity_pct,
                         OPACITY_MIN_PCT,
                         OPACITY_MAX_PCT,
@@ -1094,7 +1133,13 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 140.0 * s, "Background style");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 140.0 * s,
+                        "Background style",
+                        "Changes the island background visual effect.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 134.0 * s,
@@ -1109,7 +1154,13 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 140.0 * s, "Player layout");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 140.0 * s,
+                        "Player layout",
+                        "Changes the expanded player arrangement.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 134.0 * s,
@@ -1124,7 +1175,13 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 140.0 * s, "Closed pill");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 140.0 * s,
+                        "Closed pill",
+                        "Changes the compact pill display style.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 134.0 * s,
@@ -1139,7 +1196,13 @@ impl SettingsWinController {
                     );
                     y += a_row_h;
 
-                    self.draw_row_label(cl, y, cr - 100.0 * s, "Accent color");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 100.0 * s,
+                        "Accent color",
+                        "Sets the highlight color of the island.",
+                    );
                     self.draw_pill_btn(
                         D2D_RECT_F {
                             left: cr - 92.0 * s,
@@ -1190,7 +1253,13 @@ impl SettingsWinController {
                     }
                 }
                 SettingsTab::Lyrics => {
-                    self.draw_row_label(cl, y, cr - 130.0 * s, "Romanization");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 130.0 * s,
+                        "Romanization",
+                        "Chooses original, romanized, or both lyrics.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 120.0 * s,
@@ -1205,7 +1274,13 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 130.0 * s, "Karaoke effect");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 130.0 * s,
+                        "Karaoke effect",
+                        "Changes the active lyric highlight animation.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 120.0 * s,
@@ -1225,6 +1300,7 @@ impl SettingsWinController {
                         cr,
                         y,
                         "Font size",
+                        "Adjusts the lyrics text size.",
                         settings.lyrics_font_px,
                         FONT_MIN_PX,
                         FONT_MAX_PX,
@@ -1236,7 +1312,13 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 180.0 * s, "Global offset");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 180.0 * s,
+                        "Global offset",
+                        "Shifts lyric timing for all songs.",
+                    );
                     self.draw_stepper(
                         cr - 48.0 * s,
                         y,
@@ -1265,7 +1347,13 @@ impl SettingsWinController {
                     } else {
                         format!("Song: {track_title}")
                     };
-                    self.draw_row_label(cl, y, cr - 180.0 * s, &song_lbl);
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 180.0 * s,
+                        &song_lbl,
+                        "Shifts lyric timing for this song only.",
+                    );
                     self.draw_stepper(
                         cr - 48.0 * s,
                         y,
@@ -1294,7 +1382,13 @@ impl SettingsWinController {
                         (None, Some(src)) => format!("Auto ({})", src.label()),
                         (None, None) => "Auto".to_string(),
                     };
-                    self.draw_row_label(cl, y, cr - 150.0 * s, "Lyrics source");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 150.0 * s,
+                        "Lyrics source",
+                        "Selects the lyrics provider for this song.",
+                    );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
                             left: cr - 144.0 * s,
@@ -1309,7 +1403,13 @@ impl SettingsWinController {
                     );
                 }
                 SettingsTab::Source => {
-                    self.draw_row_label(cl, y, cr - 110.0 * s, "Spotify only");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 110.0 * s,
+                        "Spotify only",
+                        "Tracks playback from Spotify only.",
+                    );
                     self.draw_pill_btn(
                         D2D_RECT_F {
                             left: cr - 92.0 * s,
@@ -1328,7 +1428,13 @@ impl SettingsWinController {
                     );
                     y += row_h;
 
-                    self.draw_row_label(cl, y, cr - 110.0 * s, "Any media player");
+                    self.draw_row_label(
+                        cl,
+                        y,
+                        cr - 110.0 * s,
+                        "Any media player",
+                        "Tracks playback from any Windows media player.",
+                    );
                     self.draw_pill_btn(
                         D2D_RECT_F {
                             left: cr - 92.0 * s,
@@ -1434,7 +1540,11 @@ impl SettingsWinController {
                         )
                     })
                     .collect(),
-                    DropdownId::PillStyle => [PillStyle::Lyrics, PillStyle::MinimalArt]
+                    DropdownId::PillStyle => [
+                        PillStyle::Lyrics,
+                        PillStyle::Karaoke,
+                        PillStyle::MinimalArt,
+                    ]
                         .into_iter()
                         .map(|v| {
                             (
@@ -1460,7 +1570,10 @@ impl SettingsWinController {
                     .collect(),
                     DropdownId::KaraokeEffect => [
                         KaraokeEffect::Glow,
+                        KaraokeEffect::Bounce,
                         KaraokeEffect::Sweep,
+                        KaraokeEffect::Highlight,
+                        KaraokeEffect::LineFocus,
                         KaraokeEffect::Fade,
                     ]
                     .into_iter()
@@ -1493,25 +1606,105 @@ impl SettingsWinController {
             }
 
             if self.tooltip_ready && self.open_dropdown.is_none() {
-                self.draw_header_tooltip(wf, maximized);
+                self.draw_tooltip(wf, hf, maximized);
             }
 
             let _ = self.dc_rt.EndDraw(None, None);
         }
     }
 
-    fn draw_row_label(&self, left: f32, top: f32, right: f32, label: &str) {
+    fn draw_row_label(
+        &mut self,
+        left: f32,
+        top: f32,
+        right: f32,
+        label: &str,
+        info: &'static str,
+    ) {
+        let s = self.scale;
+        let icon_d = 11.0 * s;
+        let icon_gap = 5.0 * s;
+        let max_text_w = (right - left - icon_d - icon_gap - 2.0 * s).max(20.0 * s);
+
+        let text_w = unsafe {
+            let wtext: Vec<u16> = label.encode_utf16().collect();
+            self.dw
+                .CreateTextLayout(&wtext, &self.fmt_label, max_text_w, 30.0 * s)
+                .ok()
+                .and_then(|layout| {
+                    let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut m).ok().map(|()| m.width)
+                })
+                .unwrap_or(max_text_w)
+                .min(max_text_w)
+        };
+
         self.draw_text(
             label,
             &self.fmt_label,
             D2D_RECT_F {
                 left,
-                top: top + 2.0 * self.scale,
-                right,
-                bottom: top + 32.0 * self.scale,
+                top: top + 2.0 * s,
+                right: left + max_text_w,
+                bottom: top + 32.0 * s,
             },
             rgba(1.0, 1.0, 1.0, 0.88),
         );
+
+        let act = SettingsAction::InfoTip(info);
+        let hov = self.hovered == Some(act);
+        let cx = left + text_w + icon_gap + icon_d * 0.5;
+        let cy = top + 17.5 * s;
+        let r = icon_d * 0.5;
+        let col = if hov {
+            rgba(1.0, 1.0, 1.0, 0.58)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.34)
+        };
+        unsafe {
+            self.dc_rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                self.set_brush(col),
+                0.95 * s,
+                None,
+            );
+            // Matte vector "i" centered inside the ring (pixel-aligned at every DPI)
+            self.dc_rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx,
+                        y: cy - 2.2 * s,
+                    },
+                    radiusX: 0.75 * s,
+                    radiusY: 0.75 * s,
+                },
+                self.set_brush(col),
+            );
+            self.dc_rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx,
+                    y: cy - 0.5 * s,
+                },
+                D2D_POINT_2F {
+                    x: cx,
+                    y: cy + 2.7 * s,
+                },
+                self.set_brush(col),
+                1.1 * s,
+                None,
+            );
+        }
+        self.hits.push(SettingsHit {
+            left: cx - r - 4.0 * s,
+            top: cy - r - 4.0 * s,
+            right: cx + r + 4.0 * s,
+            bottom: cy + r + 4.0 * s,
+            action: act,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1521,6 +1714,7 @@ impl SettingsWinController {
         cr: f32,
         top: f32,
         label: &str,
+        info: &'static str,
         value: u32,
         min: u32,
         max: u32,
@@ -1531,9 +1725,9 @@ impl SettingsWinController {
         accent: D2D1_COLOR_F,
     ) {
         let s = self.scale;
-        self.draw_row_label(cl, top, cl + 98.0 * s, label);
+        self.draw_row_label(cl, top, cl + 114.0 * s, label, info);
 
-        let track_left = cl + 104.0 * s;
+        let track_left = cl + 120.0 * s;
         let track_right = (cr - 118.0 * s).max(track_left + 40.0 * s);
         let cy = top + 17.0 * s;
         let track_h = 4.0 * s;
@@ -1641,53 +1835,111 @@ impl SettingsWinController {
         );
     }
 
-    fn draw_header_tooltip(&self, wf: f32, maximized: bool) {
+    fn draw_tooltip(&self, wf: f32, hf: f32, maximized: bool) {
         let Some(act) = self.hovered else {
             return;
-        };
-        let label = match act {
-            SettingsAction::ToggleMaximize => {
-                if maximized {
-                    "Restore"
-                } else {
-                    "Maximize"
-                }
-            }
-            SettingsAction::Close => "Close",
-            _ => return,
         };
         let Some(hit) = self.hits.iter().find(|h| h.action == act) else {
             return;
         };
         let s = self.scale;
-        let tip_w = (label.len() as f32 * 5.4 + 12.0) * s;
-        let tip_h = 18.0 * s;
-        let cx = (hit.left + hit.right) * 0.5;
-        let pad = 6.0 * s;
-        let left = (cx - tip_w * 0.5).clamp(pad, (wf - pad - tip_w).max(pad));
-        let top = hit.bottom + 4.0 * s;
-        let rect = D2D_RECT_F {
-            left,
-            top,
-            right: left + tip_w,
-            bottom: top + tip_h,
-        };
-        let rr = D2D1_ROUNDED_RECT {
-            rect,
-            radiusX: 3.5 * s,
-            radiusY: 3.5 * s,
-        };
-        unsafe {
-            self.dc_rt
-                .FillRoundedRectangle(&rr, self.set_brush(rgba(0.11, 0.115, 0.14, 0.96)));
-            self.dc_rt.DrawRoundedRectangle(
-                &rr,
-                self.set_brush(rgba(1.0, 1.0, 1.0, 0.24)),
-                1.0,
-                None,
-            );
+        let pad = 8.0 * s;
+
+        match act {
+            SettingsAction::ToggleMaximize | SettingsAction::Close => {
+                let label = if act == SettingsAction::Close {
+                    "Close"
+                } else if maximized {
+                    "Restore"
+                } else {
+                    "Maximize"
+                };
+                let tip_w = (label.len() as f32 * 5.4 + 12.0) * s;
+                let tip_h = 18.0 * s;
+                let cx = (hit.left + hit.right) * 0.5;
+                let left = (cx - tip_w * 0.5).clamp(pad, (wf - pad - tip_w).max(pad));
+                let top = hit.bottom + 4.0 * s;
+                let rect = D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + tip_w,
+                    bottom: top + tip_h,
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 3.5 * s,
+                    radiusY: 3.5 * s,
+                };
+                unsafe {
+                    self.dc_rt
+                        .FillRoundedRectangle(&rr, self.set_brush(rgba(0.11, 0.115, 0.14, 0.96)));
+                    self.dc_rt.DrawRoundedRectangle(
+                        &rr,
+                        self.set_brush(rgba(1.0, 1.0, 1.0, 0.24)),
+                        1.0,
+                        None,
+                    );
+                }
+                self.draw_text(label, &self.fmt_tooltip, rect, rgba(1.0, 1.0, 1.0, 0.94));
+            }
+            SettingsAction::InfoTip(desc) => {
+                let max_text_w = (260.0 * s).min((wf - 36.0 * s).max(120.0 * s));
+                let wtext: Vec<u16> = desc.encode_utf16().collect();
+                let (measured_w, measured_h) = unsafe {
+                    self.dw
+                        .CreateTextLayout(&wtext, &self.fmt_hint, max_text_w, 160.0 * s)
+                        .ok()
+                        .and_then(|layout| {
+                            let mut m =
+                                windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                            layout.GetMetrics(&mut m).ok().map(|()| (m.width, m.height))
+                        })
+                        .unwrap_or((max_text_w, 32.0 * s))
+                };
+                let pad_x = 10.0 * s;
+                let pad_y = 7.0 * s;
+                let tip_w = (measured_w.ceil() + pad_x * 2.0).min(wf - pad * 2.0);
+                let tip_h = measured_h.ceil() + pad_y * 2.0;
+                let left = (hit.left - 4.0 * s).clamp(pad, (wf - pad - tip_w).max(pad));
+                let mut top = hit.bottom + 6.0 * s;
+                if top + tip_h > hf - pad {
+                    top = (hit.top - 6.0 * s - tip_h).max(pad);
+                }
+                let rect = D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + tip_w,
+                    bottom: top + tip_h,
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 7.0 * s,
+                    radiusY: 7.0 * s,
+                };
+                unsafe {
+                    self.dc_rt
+                        .FillRoundedRectangle(&rr, self.set_brush(rgba(0.11, 0.115, 0.15, 0.98)));
+                    self.dc_rt.DrawRoundedRectangle(
+                        &rr,
+                        self.set_brush(rgba(1.0, 1.0, 1.0, 0.24)),
+                        1.0,
+                        None,
+                    );
+                }
+                self.draw_text(
+                    desc,
+                    &self.fmt_hint,
+                    D2D_RECT_F {
+                        left: rect.left + pad_x,
+                        top: rect.top + pad_y,
+                        right: rect.right - pad_x,
+                        bottom: rect.bottom - pad_y,
+                    },
+                    rgba(1.0, 1.0, 1.0, 0.94),
+                );
+            }
+            _ => {}
         }
-        self.draw_text(label, &self.fmt_tooltip, rect, rgba(1.0, 1.0, 1.0, 0.94));
     }
 
     fn draw_stepper(
@@ -1864,7 +2116,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     if let Some(win) = c.borrow_mut().as_mut() {
                         if matches!(
                             win.hovered,
-                            Some(SettingsAction::ToggleMaximize | SettingsAction::Close)
+                            Some(
+                                SettingsAction::ToggleMaximize
+                                    | SettingsAction::Close
+                                    | SettingsAction::InfoTip(_)
+                            )
                         ) {
                             win.tooltip_ready = true;
                             show = true;
@@ -1922,7 +2178,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             let _ = KillTimer(hwnd, TIMER_SETTINGS_TOOLTIP);
                             if matches!(
                                 next,
-                                Some(SettingsAction::ToggleMaximize | SettingsAction::Close)
+                                Some(
+                                    SettingsAction::ToggleMaximize
+                                        | SettingsAction::Close
+                                        | SettingsAction::InfoTip(_)
+                                )
                             ) {
                                 let _ = SetTimer(
                                     hwnd,
@@ -2038,6 +2298,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     if act == SettingsAction::Close {
                         return Outcome::Close;
                     }
+                    if matches!(act, SettingsAction::InfoTip(_)) {
+                        return Outcome::None;
+                    }
                     if act == SettingsAction::QuitApp {
                         return Outcome::QuitApp(win.island_hwnd);
                     }
@@ -2060,7 +2323,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
 
                     win.open_dropdown = None;
-                    let mut startup_change: Option<bool> = None;
+                    let mut startup_change: Option<StartupMode> = None;
                     let saved_copy = {
                         let mut g = win.shared.lock().unwrap();
                         let track_key = g.current_track_key.clone();
@@ -2068,18 +2331,13 @@ unsafe extern "system" fn settings_wnd_proc(
                         match act {
                             SettingsAction::SetStartupMode(mode) => {
                                 s.set_startup_mode(mode);
-                                startup_change = Some(mode.runs_at_login());
+                                startup_change = Some(mode);
                             }
                             SettingsAction::SetExpandTrigger(v) => {
                                 s.expand_trigger = v;
                             }
                             SettingsAction::ToggleHideIdle => {
                                 s.hide_when_idle = !s.hide_when_idle;
-                                if !s.hide_when_idle
-                                    && s.startup_mode == StartupMode::WhenMediaPlays
-                                {
-                                    s.startup_mode = StartupMode::AtLogin;
-                                }
                             }
                             SettingsAction::PrevMonitor => {
                                 let (_, count) = get_monitor(0);
@@ -2202,8 +2460,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         Arc::clone(&g.settings)
                     };
 
-                    if let Some(enabled) = startup_change {
-                        (win.callbacks.apply_startup)(enabled);
+                    if let Some(mode) = startup_change {
+                        (win.callbacks.apply_startup)(mode);
                     }
                     (win.callbacks.save_settings)(&saved_copy);
                     return Outcome::Repaint(win.island_hwnd, false);

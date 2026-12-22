@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub const OFFSET_MIN_MS: i64 = -3000;
 pub const OFFSET_MAX_MS: i64 = 3000;
-pub const OFFSET_STEP_MS: i64 = 200;
+pub const OFFSET_STEP_MS: i64 = 50;
 
 pub const SONG_OFFSET_MIN_MS: i64 = -5000;
 pub const SONG_OFFSET_MAX_MS: i64 = 5000;
@@ -87,10 +87,6 @@ impl StartupMode {
     pub fn runs_at_login(self) -> bool {
         !matches!(self, Self::Off)
     }
-
-    pub fn hides_when_idle(self) -> bool {
-        matches!(self, Self::WhenMediaPlays)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -166,14 +162,6 @@ pub enum BgEffect {
 }
 
 impl BgEffect {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Animated => Self::Ambient,
-            Self::Ambient => Self::Solid,
-            Self::Solid => Self::Animated,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Animated => "Animated",
@@ -187,24 +175,22 @@ impl BgEffect {
 pub enum KaraokeEffect {
     #[default]
     Glow,
+    Bounce,
     Sweep,
+    Highlight,
+    LineFocus,
     Fade,
 }
 
 impl KaraokeEffect {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Glow => Self::Sweep,
-            Self::Sweep => Self::Fade,
-            Self::Fade => Self::Glow,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Glow => "Glow",
+            Self::Bounce => "Bounce",
             Self::Sweep => "Sweep",
-            Self::Fade => "Fade",
+            Self::Highlight => "Highlight",
+            Self::LineFocus => "Line Focus",
+            Self::Fade => "Line Fade",
         }
     }
 }
@@ -218,14 +204,6 @@ pub enum PlayerLayout {
 }
 
 impl PlayerLayout {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::SideBySide => Self::Classic,
-            Self::Classic => Self::LyricsBar,
-            Self::LyricsBar => Self::SideBySide,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::SideBySide => "Side by side",
@@ -239,20 +217,15 @@ impl PlayerLayout {
 pub enum PillStyle {
     #[default]
     Lyrics,
+    Karaoke,
     MinimalArt,
 }
 
 impl PillStyle {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Lyrics => Self::MinimalArt,
-            Self::MinimalArt => Self::Lyrics,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Lyrics => "Lyrics",
+            Self::Karaoke => "Karaoke",
             Self::MinimalArt => "Minimal",
         }
     }
@@ -306,13 +279,15 @@ impl MediaState {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub enum LyricsSource {
+    /// Pushed by Spotify through the bridge (wins tie-breakers when scores are equal).
+    Spotify,
     Amll,
     Kugou,
     Netease,
+    QqMusic,
     #[default]
     Lrclib,
-    /// Pushed by Spotify through the bridge.
-    Spotify,
+    Musixmatch,
 }
 
 impl LyricsSource {
@@ -321,7 +296,9 @@ impl LyricsSource {
             Self::Amll => "AMLL",
             Self::Kugou => "Kugou",
             Self::Netease => "NetEase",
+            Self::QqMusic => "QQ Music",
             Self::Lrclib => "LRCLIB",
+            Self::Musixmatch => "Musixmatch",
             Self::Spotify => "Spotify",
         }
     }
@@ -343,8 +320,8 @@ pub struct LyricsRecord {
     pub synced_lyrics: Option<String>,
     #[serde(default)]
     pub ttml_lyrics: Option<String>,
-    /// Word-timed NetEase YRC or Kugou KRC text.
-    #[serde(skip)]
+    /// Word-timed NetEase YRC, Kugou KRC, or Spicy Lyrics bridge text.
+    #[serde(default)]
     pub word_lyrics: Option<String>,
     /// Provider romanization for `word_lyrics`: per timed line, per syllable.
     #[serde(skip)]
@@ -501,9 +478,6 @@ impl AppSettings {
             self.startup_mode = StartupMode::AtLogin;
         }
         self.start_with_windows = self.startup_mode.runs_at_login();
-        if self.startup_mode.hides_when_idle() {
-            self.hide_when_idle = true;
-        }
         self.island_scale_pct = self.island_scale_pct.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
         self.opacity_pct = self.opacity_pct.clamp(OPACITY_MIN_PCT, OPACITY_MAX_PCT);
         self.lyrics_font_px = self.lyrics_font_px.clamp(FONT_MIN_PX, FONT_MAX_PX);
@@ -517,13 +491,10 @@ impl AppSettings {
     pub fn set_startup_mode(&mut self, mode: StartupMode) {
         self.startup_mode = mode;
         self.start_with_windows = mode.runs_at_login();
-        if mode.hides_when_idle() {
-            self.hide_when_idle = true;
-        }
     }
 
     pub fn should_hide_when_idle(&self) -> bool {
-        self.hide_when_idle || self.startup_mode.hides_when_idle()
+        self.hide_when_idle
     }
 
     #[cfg(test)]
@@ -561,22 +532,6 @@ impl AppSettings {
             self.song_offsets.remove(track_key);
         } else {
             self.song_offsets.insert(track_key.to_string(), next);
-        }
-    }
-
-    /// Remembers the source after `shown` for this song. Does nothing without an alternative.
-    pub fn choose_next_lyrics_source(
-        &mut self,
-        track_key: &str,
-        shown: Option<LyricsSource>,
-        available: &[LyricsSource],
-    ) {
-        let at = available.iter().position(|s| Some(*s) == shown);
-        let next = at.map_or(0, |i| (i + 1) % available.len().max(1));
-        if let Some(&source) = available.get(next) {
-            if !track_key.is_empty() && Some(source) != shown {
-                self.lyrics_choices.insert(track_key.to_string(), source);
-            }
         }
     }
 
@@ -698,6 +653,8 @@ pub struct BridgeClock {
     pub artist: String,
     pub position_ms: i64,
     pub is_playing: bool,
+    #[serde(default)]
+    pub art_url: Option<String>,
 }
 
 impl BridgeClock {
@@ -717,10 +674,31 @@ pub trait LyricsBridgePort: Send + Sync + 'static {
 
     /// The most recently received position and how many milliseconds ago it arrived.
     fn clock(&self) -> Option<(BridgeClock, i64)>;
+
+    /// Optional callback invoked immediately when new position or lyrics arrive from Spotify.
+    fn set_wake_callback(&self, _cb: Box<dyn Fn() + Send + Sync>) {}
 }
 
 pub trait RomanizerPort: Send + Sync + 'static {
     fn romanize(&self, text: &str, lang: SongLanguage) -> Option<String>;
+
+    /// Romanizes a sequence of `(text, spaced_before)` pieces while preserving
+    /// cross-syllable context (Korean phonological assimilation, Chinese polyphones).
+    /// Returns `None` if no piece changed.
+    fn romanize_pieces(&self, pieces: &[(&str, bool)], lang: SongLanguage) -> Option<Vec<String>> {
+        let mut any_changed = false;
+        let out = pieces
+            .iter()
+            .map(|(p, _)| match self.romanize(p, lang) {
+                Some(r) => {
+                    any_changed = true;
+                    r
+                }
+                None => p.trim().to_string(),
+            })
+            .collect();
+        any_changed.then_some(out)
+    }
 }
 
 pub trait SettingsPort: Send + Sync + 'static {
@@ -729,7 +707,7 @@ pub trait SettingsPort: Send + Sync + 'static {
 }
 
 pub trait StartupPort: Send + Sync + 'static {
-    fn set_run_at_login(&self, enabled: bool) -> Result<(), String>;
+    fn set_startup_mode(&self, mode: StartupMode) -> Result<(), String>;
 }
 
 #[cfg(test)]
@@ -813,22 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn cycles_and_saves_the_lyrics_source_per_song() {
-        use LyricsSource::{Kugou, Netease, Spotify};
-        let mut settings = AppSettings::default();
-        let available = [Kugou, Netease, Spotify];
-        settings.choose_next_lyrics_source("A::B", Some(Kugou), &available);
-        assert_eq!(settings.lyrics_choices["A::B"], Netease);
-        settings.choose_next_lyrics_source("A::B", Some(Spotify), &available);
-        assert_eq!(settings.lyrics_choices["A::B"], Kugou);
-        // No alternative: nothing is saved.
-        settings.choose_next_lyrics_source("C::D", Some(Kugou), &[Kugou]);
-        settings.choose_next_lyrics_source("C::D", None, &[]);
-        assert!(!settings.lyrics_choices.contains_key("C::D"));
-
-        let saved = serde_json::to_string(&settings).unwrap();
-        assert_eq!(AppSettings::from_json_str(&saved), settings);
-        // A source this version does not know must not wipe the other settings.
+    fn unknown_lyrics_choice_keeps_other_settings() {
         let unknown = r#"{"opacity_pct":84,"lyrics_choices":{"A::B":"Future"}}"#;
         let loaded = AppSettings::from_json_str(unknown);
         assert_eq!(loaded.opacity_pct, 84);
@@ -847,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_mode_migrates_legacy_flag_and_enables_idle_hide() {
+    fn startup_mode_migrates_legacy_flag_without_forcing_idle_hide() {
         let legacy = AppSettings::from_json_str(r#"{"start_with_windows":true}"#);
         assert_eq!(legacy.startup_mode, StartupMode::AtLogin);
         assert!(legacy.start_with_windows);
@@ -856,13 +819,13 @@ mod tests {
         let mut s = AppSettings::default();
         s.set_startup_mode(StartupMode::WhenMediaPlays);
         assert!(s.start_with_windows);
-        assert!(s.hide_when_idle);
-        assert!(s.should_hide_when_idle());
+        assert!(!s.hide_when_idle);
+        assert!(!s.should_hide_when_idle());
 
         let saved = serde_json::to_string(&s).unwrap();
         let reloaded = AppSettings::from_json_str(&saved);
         assert_eq!(reloaded.startup_mode, StartupMode::WhenMediaPlays);
-        assert!(reloaded.should_hide_when_idle());
+        assert!(!reloaded.should_hide_when_idle());
 
         s.set_startup_mode(StartupMode::Off);
         assert!(!s.start_with_windows);

@@ -78,7 +78,13 @@ impl LyricsProviderPort for LrclibAdapter {
     ) -> Result<Vec<LyricsRecord>, String> {
         let exact = self.fetch_exact(track_name, artist_name, album_name, duration_sec);
         if let Ok(Some(rec)) = &exact {
-            if rec.has_synced_content() {
+            // Only short-circuit when exact lookup returned actual synced lyrics
+            // (not a potentially mis-tagged `instrumental: true` entry).
+            if rec
+                .synced_lyrics
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
                 return Ok(vec![rec.clone()]);
             }
         }

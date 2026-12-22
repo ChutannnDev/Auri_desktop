@@ -317,8 +317,13 @@ impl LyricsProviderPort for AmllTtmlAdapter {
     }
 }
 
-/// How long a song waits for its providers; slower ones are ranked without.
-const FETCH_DEADLINE: Duration = Duration::from_secs(8);
+/// Max time a song waits when no synced lyrics have arrived yet.
+const FETCH_DEADLINE: Duration = Duration::from_secs(6);
+/// Once any provider returns synced lyrics, wait up to this long for slower siblings
+/// (AMLL, Kugou, NetEase, QQ Music) so cross-source ranking has all healthy sources.
+const SETTLE_AFTER_HIT: Duration = Duration::from_millis(1500);
+/// Once 2+ synced providers arrive and one has word timing, settle faster.
+const SETTLE_AFTER_WORD_PAIR: Duration = Duration::from_millis(800);
 
 struct Provider {
     port: Arc<dyn LyricsProviderPort>,
@@ -409,12 +414,39 @@ impl LyricsProviderPort for CompositeLyricsAdapter {
         }
         drop(tx);
 
-        let end = Instant::now() + self.deadline;
+        let mut end = Instant::now() + self.deadline;
         let mut arrived = Vec::with_capacity(asked);
         let mut last_err = None;
+        let mut synced_providers = 0usize;
+        let mut has_word_timed = false;
         for _ in 0..asked {
             match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                Ok((index, Ok(list))) => arrived.push((index, list)),
+                Ok((index, Ok(list))) => {
+                    let got_synced = list.iter().any(LyricsRecord::has_synced_content);
+                    if got_synced {
+                        synced_providers += 1;
+                        if list.iter().any(|r| {
+                            r.ttml_lyrics
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                                || r.word_lyrics
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                        }) {
+                            has_word_timed = true;
+                        }
+                        let grace = if synced_providers >= 2 && has_word_timed {
+                            SETTLE_AFTER_WORD_PAIR
+                        } else {
+                            SETTLE_AFTER_HIT
+                        };
+                        let fast_end = Instant::now() + grace;
+                        if fast_end < end {
+                            end = fast_end;
+                        }
+                    }
+                    arrived.push((index, list));
+                }
                 Ok((_, Err(e))) => {
                     complete = false;
                     last_err = Some(e);
