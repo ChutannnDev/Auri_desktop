@@ -3067,12 +3067,18 @@ impl IslandRenderer {
                         rgba(1.0, 1.0, 1.0, 0.88),
                     );
                 } else if let Some(media) = snap.media {
-                    let art_sz = 26.0 * s;
+                    let is_karaoke_pill = snap.settings.pill_style == PillStyle::Karaoke;
+                    let art_sz = if is_karaoke_pill {
+                        (hf - 16.0 * s).clamp(34.0 * s, 58.0 * s)
+                    } else {
+                        26.0 * s
+                    };
                     let art_y = (hf - art_sz) * 0.5;
+                    let art_left = if is_karaoke_pill { art_y } else { 10.0 * s };
                     let art_rect = D2D_RECT_F {
-                        left: 10.0 * s,
+                        left: art_left,
                         top: art_y,
-                        right: 10.0 * s + art_sz,
+                        right: art_left + art_sz,
                         bottom: art_y + art_sz,
                     };
                     self.draw_rounded_album_art(art_rect, art_sz * 0.5, accent);
@@ -3100,8 +3106,11 @@ impl IslandRenderer {
                             );
                         }
                         PillStyle::Lyrics | PillStyle::Karaoke => {
-                            let is_karaoke_pill = snap.settings.pill_style == PillStyle::Karaoke;
-                            let text_l = if is_karaoke_pill { 52.0 * s } else { 44.0 * s };
+                            let text_l = if is_karaoke_pill {
+                                art_left + art_sz + 10.0 * s
+                            } else {
+                                44.0 * s
+                            };
                             let text_r = (wf - if is_karaoke_pill { 40.0 * s } else { 36.0 * s })
                                 .max(text_l + 40.0);
                             let active_fmt = if is_karaoke_pill {
