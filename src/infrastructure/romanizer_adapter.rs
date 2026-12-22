@@ -1,5 +1,10 @@
 use crate::domain::{RomanizerPort, SongLanguage};
+use lindera::dictionary::load_dictionary;
+use lindera::mode::Mode;
+use lindera::segmenter::Segmenter;
 use pinyin::ToPinyin;
+use std::borrow::Cow;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Korean (Revised Romanization with phonological assimilation rules)
@@ -651,275 +656,359 @@ fn romanize_chinese_pieces(pieces: &[(&str, bool)]) -> Option<Vec<String>> {
 }
 
 // ---------------------------------------------------------------------------
-// Japanese (Lyric-aware kanji disambiguation + kakasi + particle post-pass)
+// Japanese (Lindera MeCab + IPADIC morphological analyzer -> Hepburn Romaji)
 // ---------------------------------------------------------------------------
 
-fn is_kanji(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3005)
+fn ja_segmenter() -> Option<&'static Segmenter> {
+    static SEG: OnceLock<Option<Segmenter>> = OnceLock::new();
+    SEG.get_or_init(|| {
+        let dict = load_dictionary("embedded://ipadic").ok()?;
+        Some(Segmenter::new(Mode::Normal, dict, None))
+    })
+    .as_ref()
 }
 
-/// Multi-character Japanese lyric words that `kakasi` frequently misreads or splits badly.
-/// Replaced with hiragana (with surrounding word boundary spaces) before `kakasi::convert`.
-const JA_COMPOUND_OVERRIDES: &[(&str, &str)] = &[
-    ("いつまでも", "いつまでも"),
-    ("愛してる", "あいしてる"),
-    ("流れ星", "ながれぼし"),
-    ("大丈夫", "だいじょうぶ"),
-    ("物語", "ものがたり"),
-    ("悲しみ", "かなしみ"),
-    ("始まり", "はじまり"),
-    ("終わり", "おわり"),
-    ("気持ち", "きもち"),
-    ("大好き", "だいすき"),
-    ("幸せ", "しあわせ"),
-    ("出会い", "であい"),
-    ("今すぐ", "いますぐ"),
-    ("今でも", "いまでも"),
-    ("明日", "あした"),
-    ("今日", "きょう"),
-    ("昨日", "きのう"),
-    ("今夜", "こんや"),
-    ("一人", "ひとり"),
-    ("二人", "ふたり"),
-    ("大人", "おとな"),
-    ("笑顔", "えがお"),
-    ("言葉", "ことば"),
-    ("本当", "ほんとう"),
-    ("世界", "せかい"),
-    ("時間", "じかん"),
-    ("未来", "みらい"),
-    ("永遠", "えいえん"),
-    ("運命", "うんめい"),
-    ("奇跡", "きせき"),
-    ("約束", "やくそく"),
-    ("記憶", "きおく"),
-    ("秘密", "ひみつ"),
-    ("背中", "せなか"),
-    ("毎日", "まいにち"),
-    ("何度", "なんど"),
-    ("全て", "すべて"),
-    ("誰か", "だれか"),
-    ("何か", "なにか"),
-    ("何処", "どこ"),
-    ("何故", "なぜ"),
-    ("想い", "おもい"),
-    ("思い", "おもい"),
-    ("願い", "ねがい"),
-    ("祈り", "いのり"),
-    ("痛み", "いたみ"),
-    ("別れ", "わかれ"),
-    ("好き", "すき"),
-    ("嫌い", "きらい"),
-    ("大切", "たいせつ"),
-    ("星空", "ほしぞら"),
-    ("夜空", "よぞら"),
-    ("青空", "あおぞら"),
-    ("花火", "はなび"),
-    ("彼女", "かのじょ"),
-    ("季節", "きせつ"),
-    ("景色", "けしき"),
-    ("太陽", "たいよう"),
-    ("手紙", "てがみ"),
-    ("写真", "しゃしん"),
-    ("時計", "とけい"),
-    ("魔法", "まほう"),
-    ("瞬間", "しゅんかん"),
-    ("理由", "りゆう"),
-    ("意味", "いみ"),
-    ("場所", "ばしょ"),
-    ("音楽", "おんがく"),
-    ("青春", "せいしゅん"),
-    ("君達", "きみたち"),
-    ("君ら", "きみら"),
-];
+fn hiragana_to_katakana(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let code = c as u32;
+            if (0x3041..=0x3096).contains(&code) {
+                char::from_u32(code + 0x60).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 
-/// Single-character Japanese lyric kanji overrides applied ONLY when NOT adjacent
-/// to another kanji (so multi-kanji compounds like 君臨, 太郎君, 星空 stay intact).
-fn ja_standalone_kanji_reading(ch: char) -> Option<&'static str> {
-    match ch {
-        '君' => Some("きみ"),
-        '私' => Some("わたし"),
-        '僕' => Some("ぼく"),
-        '俺' => Some("おれ"),
-        '彼' => Some("かれ"),
-        '今' => Some("いま"),
-        '何' => Some("なに"),
-        '誰' => Some("だれ"),
-        '空' => Some("そら"),
-        '風' => Some("かぜ"),
-        '星' => Some("ほし"),
-        '夢' => Some("ゆめ"),
-        '心' => Some("こころ"),
-        '涙' => Some("なみだ"),
-        '声' => Some("こえ"),
-        '光' => Some("ひかり"),
-        '影' => Some("かげ"),
-        '夜' => Some("よる"),
-        '朝' => Some("あさ"),
-        '雨' => Some("あめ"),
-        '雪' => Some("ゆき"),
-        '花' => Some("はな"),
-        '海' => Some("うみ"),
-        '月' => Some("つき"),
-        '愛' => Some("あい"),
-        '恋' => Some("こい"),
-        '目' => Some("め"),
-        '手' => Some("て"),
-        '胸' => Some("むね"),
-        '瞳' => Some("ひとみ"),
-        '翼' => Some("つばさ"),
-        '歌' => Some("うた"),
-        '音' => Some("おと"),
-        '色' => Some("いろ"),
-        '道' => Some("みち"),
-        '街' => Some("まち"),
-        '扉' => Some("とびら"),
-        '鍵' => Some("かぎ"),
-        '傷' => Some("きず"),
-        '嘘' => Some("うそ"),
-        '春' => Some("はる"),
-        '夏' => Some("なつ"),
-        '秋' => Some("あき"),
-        '冬' => Some("ふゆ"),
-        '鳥' => Some("とり"),
-        '雲' => Some("くも"),
-        '虹' => Some("にじ"),
-        '炎' => Some("ほのお"),
-        '氷' => Some("こおり"),
-        '指' => Some("ゆび"),
-        '名' => Some("な"),
-        '人' => Some("ひと"),
-        '時' => Some("とき"),
-        '中' => Some("なか"),
-        '前' => Some("まえ"),
-        '上' => Some("うえ"),
-        '下' => Some("した"),
-        '隣' => Some("となり"),
-        '側' => Some("そば"),
-        '奥' => Some("おく"),
-        '先' => Some("さき"),
-        '事' => Some("こと"),
-        '物' => Some("もの"),
+fn kana_pair_romaji(a: char, b: char) -> Option<&'static str> {
+    match (a, b) {
+        ('キ', 'ャ') => Some("kya"),
+        ('キ', 'ュ') => Some("kyu"),
+        ('キ', 'ョ') => Some("kyo"),
+        ('ギ', 'ャ') => Some("gya"),
+        ('ギ', 'ュ') => Some("gyu"),
+        ('ギ', 'ョ') => Some("gyo"),
+        ('シ', 'ャ') => Some("sha"),
+        ('シ', 'ュ') => Some("shu"),
+        ('シ', 'ェ') => Some("she"),
+        ('シ', 'ョ') => Some("sho"),
+        ('ジ', 'ャ') => Some("ja"),
+        ('ジ', 'ュ') => Some("ju"),
+        ('ジ', 'ェ') => Some("je"),
+        ('ジ', 'ョ') => Some("jo"),
+        ('チ', 'ャ') => Some("cha"),
+        ('チ', 'ュ') => Some("chu"),
+        ('チ', 'ェ') => Some("che"),
+        ('チ', 'ョ') => Some("cho"),
+        ('ヂ', 'ャ') => Some("ja"),
+        ('ヂ', 'ュ') => Some("ju"),
+        ('ヂ', 'ョ') => Some("jo"),
+        ('ニ', 'ャ') => Some("nya"),
+        ('ニ', 'ュ') => Some("nyu"),
+        ('ニ', 'ョ') => Some("nyo"),
+        ('ヒ', 'ャ') => Some("hya"),
+        ('ヒ', 'ュ') => Some("hyu"),
+        ('ヒ', 'ョ') => Some("hyo"),
+        ('ビ', 'ャ') => Some("bya"),
+        ('ビ', 'ュ') => Some("byu"),
+        ('ビ', 'ョ') => Some("byo"),
+        ('ピ', 'ャ') => Some("pya"),
+        ('ピ', 'ュ') => Some("pyu"),
+        ('ピ', 'ョ') => Some("pyo"),
+        ('ミ', 'ャ') => Some("mya"),
+        ('ミ', 'ュ') => Some("myu"),
+        ('ミ', 'ョ') => Some("myo"),
+        ('リ', 'ャ') => Some("rya"),
+        ('リ', 'ュ') => Some("ryu"),
+        ('リ', 'ョ') => Some("ryo"),
+        ('テ', 'ィ') => Some("ti"),
+        ('テ', 'ュ') => Some("tyu"),
+        ('デ', 'ィ') => Some("di"),
+        ('デ', 'ュ') => Some("dyu"),
+        ('ト', 'ゥ') => Some("tu"),
+        ('ド', 'ゥ') => Some("du"),
+        ('フ', 'ァ') => Some("fa"),
+        ('フ', 'ィ') => Some("fi"),
+        ('フ', 'ェ') => Some("fe"),
+        ('フ', 'ォ') => Some("fo"),
+        ('フ', 'ュ') => Some("fyu"),
+        ('ウ', 'ィ') => Some("wi"),
+        ('ウ', 'ェ') => Some("we"),
+        ('ウ', 'ォ') => Some("wo"),
+        ('ヴ', 'ァ') => Some("va"),
+        ('ヴ', 'ィ') => Some("vi"),
+        ('ヴ', 'ェ') => Some("ve"),
+        ('ヴ', 'ォ') => Some("vo"),
+        ('ツ', 'ァ') => Some("tsa"),
+        ('ツ', 'ィ') => Some("tsi"),
+        ('ツ', 'ェ') => Some("tse"),
+        ('ツ', 'ォ') => Some("tso"),
         _ => None,
     }
 }
 
-fn preprocess_japanese(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len() * 2);
+fn kana_single_romaji(c: char) -> Option<&'static str> {
+    match c {
+        'ア' | 'ァ' => Some("a"),
+        'イ' | 'ィ' => Some("i"),
+        'ウ' | 'ゥ' => Some("u"),
+        'エ' | 'ェ' => Some("e"),
+        'オ' | 'ォ' => Some("o"),
+        'カ' | 'ヵ' => Some("ka"),
+        'キ' => Some("ki"),
+        'ク' => Some("ku"),
+        'ケ' | 'ヶ' => Some("ke"),
+        'コ' => Some("ko"),
+        'ガ' => Some("ga"),
+        'ギ' => Some("gi"),
+        'グ' => Some("gu"),
+        'ゲ' => Some("ge"),
+        'ゴ' => Some("go"),
+        'サ' => Some("sa"),
+        'シ' => Some("shi"),
+        'ス' => Some("su"),
+        'セ' => Some("se"),
+        'ソ' => Some("so"),
+        'ザ' => Some("za"),
+        'ジ' => Some("ji"),
+        'ズ' => Some("zu"),
+        'ゼ' => Some("ze"),
+        'ゾ' => Some("zo"),
+        'タ' => Some("ta"),
+        'チ' => Some("chi"),
+        'ツ' => Some("tsu"),
+        'テ' => Some("te"),
+        'ト' => Some("to"),
+        'ダ' => Some("da"),
+        'ヂ' => Some("ji"),
+        'ヅ' => Some("zu"),
+        'デ' => Some("de"),
+        'ド' => Some("do"),
+        'ナ' => Some("na"),
+        'ニ' => Some("ni"),
+        'ヌ' => Some("nu"),
+        'ネ' => Some("ne"),
+        'ノ' => Some("no"),
+        'ハ' => Some("ha"),
+        'ヒ' => Some("hi"),
+        'フ' => Some("fu"),
+        'ヘ' => Some("he"),
+        'ホ' => Some("ho"),
+        'バ' => Some("ba"),
+        'ビ' => Some("bi"),
+        'ブ' => Some("bu"),
+        'ベ' => Some("be"),
+        'ボ' => Some("bo"),
+        'パ' => Some("pa"),
+        'ピ' => Some("pi"),
+        'プ' => Some("pu"),
+        'ペ' => Some("pe"),
+        'ポ' => Some("po"),
+        'マ' => Some("ma"),
+        'ミ' => Some("mi"),
+        'ム' => Some("mu"),
+        'メ' => Some("me"),
+        'モ' => Some("mo"),
+        'ヤ' | 'ャ' => Some("ya"),
+        'ユ' | 'ュ' => Some("yu"),
+        'ヨ' | 'ョ' => Some("yo"),
+        'ラ' => Some("ra"),
+        'リ' => Some("ri"),
+        'ル' => Some("ru"),
+        'レ' => Some("re"),
+        'ロ' => Some("ro"),
+        'ワ' | 'ヮ' => Some("wa"),
+        'ヰ' => Some("wi"),
+        'ヱ' => Some("we"),
+        'ヲ' => Some("o"),
+        'ン' => Some("n"),
+        'ヴ' => Some("vu"),
+        _ => None,
+    }
+}
+
+/// Converts a Katakana (or mixed) string into clean Hepburn romaji.
+fn katakana_to_hepburn(kana: &str) -> String {
+    let chars: Vec<char> = kana.chars().collect();
+    let mut out = String::with_capacity(kana.len() * 2);
     let mut i = 0;
 
     while i < chars.len() {
-        // 1. Check multi-character compound overrides first
-        let mut matched = false;
-        for &(word, kana) in JA_COMPOUND_OVERRIDES {
-            let wchars: Vec<char> = word.chars().collect();
-            if wchars.len() <= chars.len() - i && chars[i..i + wchars.len()] == wchars[..] {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
+        let c = chars[i];
+
+        // Small ッ (sokuon): geminates the initial consonant of the following syllable
+        if c == 'ッ' {
+            if i + 1 < chars.len() {
+                let next_rom = if i + 2 < chars.len() {
+                    kana_pair_romaji(chars[i + 1], chars[i + 2])
+                        .or_else(|| kana_single_romaji(chars[i + 1]))
+                } else {
+                    kana_single_romaji(chars[i + 1])
+                };
+                if let Some(rom) = next_rom {
+                    if rom.starts_with("ch") {
+                        out.push('t');
+                    } else if let Some(first) = rom.chars().next() {
+                        if first.is_ascii_alphabetic()
+                            && !matches!(first, 'a' | 'i' | 'u' | 'e' | 'o')
+                        {
+                            out.push(first);
+                        }
+                    }
                 }
-                out.push_str(kana);
-                out.push(' ');
-                i += wchars.len();
-                matched = true;
-                break;
             }
-        }
-        if matched {
+            i += 1;
             continue;
         }
 
-        // 2. Standalone kanji override (only when NOT adjacent to another kanji)
-        let ch = chars[i];
-        let prev_kanji = i > 0 && is_kanji(chars[i - 1]);
-        let next_kanji = i + 1 < chars.len() && is_kanji(chars[i + 1]);
-        if !prev_kanji && !next_kanji {
-            if let Some(kana) = ja_standalone_kanji_reading(ch) {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
+        // Long vowel mark ー: repeat the preceding vowel
+        if c == 'ー' {
+            if let Some(last) = out.chars().last() {
+                if matches!(last, 'a' | 'i' | 'u' | 'e' | 'o') {
+                    out.push(last);
                 }
-                out.push_str(kana);
-                out.push(' ');
-                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Two-character kana digraph (キャ, シャ, ティ, ファ, ...)
+        if i + 1 < chars.len() {
+            if let Some(rom) = kana_pair_romaji(c, chars[i + 1]) {
+                out.push_str(rom);
+                i += 2;
                 continue;
             }
         }
 
-        // 3. Separate standalone particles は / へ after kanji/katakana/word boundary
-        //    so kakasi keeps them as distinct tokens for post-pass conversion (wa / e).
-        if (ch == 'は' || ch == 'へ') && i > 0 {
-            let prev = chars[i - 1];
-            let prev_is_noun_end = is_kanji(prev)
-                || matches!(prev as u32, 0x30A0..=0x30FF)
-                || out.ends_with(' ');
-            if prev_is_noun_end {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
+        // Single kana character
+        if let Some(rom) = kana_single_romaji(c) {
+            out.push_str(rom);
+            // Insert apostrophe after syllabic ン before vowels or 'y' (e.g. 恋愛 -> ren'ai)
+            if c == 'ン' && i + 1 < chars.len() {
+                let next_rom = kana_single_romaji(chars[i + 1]);
+                if next_rom.is_some_and(|r| {
+                    matches!(r.chars().next(), Some('a' | 'i' | 'u' | 'e' | 'o' | 'y'))
+                }) {
+                    out.push('\'');
                 }
-                out.push(ch);
-                out.push(' ');
-                i += 1;
-                continue;
             }
+            i += 1;
+            continue;
         }
 
-        out.push(ch);
+        // Keep Latin letters, digits, punctuation as-is
+        out.push(c);
         i += 1;
     }
 
     out
 }
 
-fn postprocess_japanese_romaji(raw: &str) -> String {
-    // Fix katakana long vowel marks that kakasi renders as '-' or '^'
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut prev_vowel: Option<char> = None;
-    for ch in raw.chars() {
-        if matches!(ch, '^' | 'ー') {
-            if let Some(v) = prev_vowel {
-                cleaned.push(v);
-            }
-            continue;
-        }
-        if matches!(ch, 'a' | 'i' | 'u' | 'e' | 'o' | 'A' | 'I' | 'U' | 'E' | 'O') {
-            prev_vowel = Some(ch.to_ascii_lowercase());
-        } else if !ch.is_ascii_alphabetic() {
-            prev_vowel = None;
-        }
-        cleaned.push(ch);
+/// Whether a token should attach directly to the previous Japanese word
+/// (inflectional endings, auxiliary verbs, sokuon continuations, punctuation).
+fn should_attach_to_prev(
+    prev_kana: &str,
+    surface: &str,
+    pos: &str,
+    sub_pos: &str,
+    prev_pos: &str,
+) -> bool {
+    if prev_kana.is_empty() {
+        return false;
     }
-
-    // Standardize Hepburn geminate "cch" -> "tch"
-    let cleaned = cleaned.replace("cch", "tch");
-
-    let raw_tokens: Vec<&str> = cleaned.split_whitespace().collect();
-    let mut out_tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
-
-    for (idx, &tok) in raw_tokens.iter().enumerate() {
-        // Standalone particle "ha" -> "wa" (skip laughter like "ha ha")
-        if tok == "ha" && idx > 0 {
-            let prev_is_ha = raw_tokens.get(idx.wrapping_sub(1)).copied() == Some("ha");
-            let next_is_ha = raw_tokens.get(idx + 1).copied() == Some("ha");
-            if !prev_is_ha && !next_is_ha {
-                out_tokens.push("wa".to_string());
-                continue;
-            }
-        }
-        // Standalone particle "he" -> "e" when following a word
-        if tok == "he" && idx > 0 {
-            out_tokens.push("e".to_string());
-            continue;
-        }
-        out_tokens.push(tok.to_string());
+    // Never leave a trailing sokuon ッ orphaned from the consonant that follows it!
+    if prev_kana.ends_with('ッ') {
+        return true;
     }
-
-    out_tokens.join(" ")
+    // Punctuation attaches cleanly to the preceding word
+    if pos == "記号" && matches!(surface, "、" | "。" | "," | "." | "!" | "?" | "！" | "？" | "…" | "・") {
+        return true;
+    }
+    // Verb/adjective inflectional auxiliaries (た, ない, ます, たい, れる, せる, ちゃう, ...)
+    if pos == "助動詞" && surface != "だ" && surface != "です" && surface != "じゃ" {
+        return true;
+    }
+    // Conjunctive particle て / で attaches to the preceding verb/adj (笑って, 砕けて)
+    if pos == "助詞" && sub_pos == "接続助詞" && matches!(surface, "て" | "で") {
+        return true;
+    }
+    // Non-independent verb/adj suffixes after て/で or verb stem (てる, でる, ちゃう, いく)
+    if pos == "動詞" && sub_pos == "非自立" && matches!(surface, "てる" | "てた" | "てるの" | "ちゃう" | "ちゃっ" | "じゃう" | "じゃっ") {
+        return true;
+    }
+    // Suffixes attached to nouns/verbs (たち, ら, さ, み, 君 as suffix)
+    if sub_pos == "接尾" && prev_pos != "助詞" && prev_pos != "記号" {
+        return true;
+    }
+    false
 }
 
 pub fn romanize_japanese(text: &str) -> String {
-    let pre = preprocess_japanese(text);
-    let converted = kakasi::convert(&pre);
-    postprocess_japanese_romaji(&converted.romaji)
+    let Some(segmenter) = ja_segmenter() else {
+        return text.to_string();
+    };
+    let Ok(mut tokens) = segmenter.segment(Cow::Borrowed(text)) else {
+        return text.to_string();
+    };
+
+    // Group tokens into natural Japanese karaoke words (in Katakana) before Hepburn conversion
+    // so sokuon (ッ) across stem + suffix (笑っ + て -> ワラッテ -> waratte) converts cleanly!
+    let mut words: Vec<(String, String)> = Vec::new(); // (kana_word, last_pos)
+
+    for tok in tokens.iter_mut() {
+        let surface = tok.surface.to_string();
+        let surface = surface.as_str();
+        if surface.trim().is_empty() {
+            continue;
+        }
+        let details: Vec<&str> = tok.details();
+        let pos = details.first().copied().unwrap_or("");
+        let sub_pos = details.get(1).copied().unwrap_or("");
+        let reading = details.get(7).copied().unwrap_or("*");
+        let pron = details.get(8).copied().unwrap_or("*");
+
+        // Determine the best Katakana reading for this token:
+        // - Particles は -> ワ (wa) and へ -> エ (e) use pronunciation.
+        // - Standalone 君 (not a name suffix) uses キミ (kimi) for lyrics.
+        // - Otherwise IPADIC reading (index 7), falling back to hiragana->katakana of surface.
+        let tok_kana: String = if pos == "助詞" && surface == "は" {
+            "ワ".to_string()
+        } else if pos == "助詞" && surface == "へ" {
+            "エ".to_string()
+        } else if surface == "君" && sub_pos != "接尾" {
+            "キミ".to_string()
+        } else if reading != "*" && !reading.is_empty() {
+            reading.to_string()
+        } else if pron != "*" && !pron.is_empty() {
+            pron.to_string()
+        } else {
+            hiragana_to_katakana(surface)
+        };
+
+        let attach = words.last().is_some_and(|(prev_kana, prev_pos)| {
+            should_attach_to_prev(prev_kana, surface, pos, sub_pos, prev_pos)
+        });
+
+        if attach {
+            if let Some((prev_kana, prev_pos)) = words.last_mut() {
+                prev_kana.push_str(&tok_kana);
+                *prev_pos = pos.to_string();
+            }
+        } else {
+            words.push((tok_kana, pos.to_string()));
+        }
+    }
+
+    words
+        .into_iter()
+        .map(|(kana, _)| katakana_to_hepburn(&kana))
+        .filter(|w| !w.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" 、", ",")
+        .replace(" 。", ".")
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,7 +1113,15 @@ mod tests {
         assert_eq!(romanize_japanese("君の名は"), "kimi no na wa");
         assert_eq!(romanize_japanese("君は僕の光"), "kimi wa boku no hikari");
         assert_eq!(romanize_japanese("明日へ走れ"), "ashita e hashire");
-        assert_eq!(romanize_japanese("空を見上げて"), "sora wo miage te");
+        assert_eq!(romanize_japanese("空を見上げて"), "sora o miagete");
+        assert_eq!(
+            romanize_japanese("笑ってしまうほど無残に砕けて散った"),
+            "waratte shimau hodo muzan ni kudakete chitta"
+        );
+        assert_eq!(
+            romanize_japanese("白か黒かもわからない世界だ"),
+            "shiro ka kuro ka mo wakaranai sekai da"
+        );
         // Multi-kanji compound containing 君 should NOT be broken into kimi
         let compound = romanize_japanese("君臨");
         assert!(compound.contains("kun"), "expected kunrin, got {compound}");
