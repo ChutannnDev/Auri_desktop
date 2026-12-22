@@ -105,7 +105,7 @@ pub fn make_text_format(
     wrap: bool,
 ) -> windows::core::Result<IDWriteTextFormat> {
     unsafe {
-        let font = wide("Segoe UI");
+        let font = wide("Candara");
         let locale = wide("en-US");
         let fmt = dw.CreateTextFormat(
             PCWSTR(font.as_ptr()),
