@@ -244,13 +244,15 @@ impl PlayerLayout {
 pub enum PillStyle {
     #[default]
     Lyrics,
+    Karaoke,
     MinimalArt,
 }
 
 impl PillStyle {
     pub fn cycle(self) -> Self {
         match self {
-            Self::Lyrics => Self::MinimalArt,
+            Self::Lyrics => Self::Karaoke,
+            Self::Karaoke => Self::MinimalArt,
             Self::MinimalArt => Self::Lyrics,
         }
     }
@@ -258,6 +260,7 @@ impl PillStyle {
     pub fn label(self) -> &'static str {
         match self {
             Self::Lyrics => "Lyrics",
+            Self::Karaoke => "Karaoke",
             Self::MinimalArt => "Minimal",
         }
     }

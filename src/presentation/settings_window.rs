@@ -1434,7 +1434,11 @@ impl SettingsWinController {
                         )
                     })
                     .collect(),
-                    DropdownId::PillStyle => [PillStyle::Lyrics, PillStyle::MinimalArt]
+                    DropdownId::PillStyle => [
+                        PillStyle::Lyrics,
+                        PillStyle::Karaoke,
+                        PillStyle::MinimalArt,
+                    ]
                         .into_iter()
                         .map(|v| {
                             (

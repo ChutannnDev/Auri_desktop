@@ -1394,6 +1394,7 @@ impl IslandRenderer {
         let cur = active_idx.unwrap_or(0);
         let interlude = interlude_line(&snap.lyrics.lines, effective_ms);
         let font_key = snap.settings.lyrics_font_px;
+        let mode = snap.settings.romaji_mode;
         // During an interlude the line just sung moves up and the dots take its place.
         let prev_idx = match (&interlude, active_idx) {
             (Some(_), idx) => idx,
@@ -1401,32 +1402,80 @@ impl IslandRenderer {
         };
         if !single_line {
             if let Some(prev_idx) = prev_idx {
+                let prev_line = &snap.lyrics.lines[prev_idx];
                 // Overlapping vocals: keep the earlier line bright while it is still being sung.
-                let still_sung = snap.lyrics.lines[prev_idx].end_ms > effective_ms;
+                let still_sung = prev_line.end_ms > effective_ms;
                 let fmt = self.fmt_card_dim.clone();
                 let prev_alpha = if still_sung {
                     0.80
                 } else {
                     0.34 + 0.44 * (1.0 - enter_t)
                 };
-                self.draw_fitted_text(
-                    &snap.lyrics.lines[prev_idx].text,
-                    &fmt,
-                    D2D_RECT_F {
-                        left: lyr_l,
-                        top: y_center - 54.0 * s + slide,
-                        right: lyr_r,
-                        bottom: y_center - 24.0 * s + slide,
-                    },
-                    rgba(1.0, 1.0, 1.0, prev_alpha),
-                    font_key,
-                );
+                if mode == RomajiMode::Both {
+                    if let Some(prev_rom) = prev_line.romanized_text.as_deref() {
+                        self.draw_fitted_text(
+                            &prev_line.text,
+                            &fmt,
+                            D2D_RECT_F {
+                                left: lyr_l,
+                                top: y_center - 62.0 * s + slide,
+                                right: lyr_r,
+                                bottom: y_center - 41.0 * s + slide,
+                            },
+                            rgba(1.0, 1.0, 1.0, prev_alpha),
+                            font_key,
+                        );
+                        let rom_fmt = self.fmt_card_romaji.clone();
+                        self.draw_fitted_text(
+                            prev_rom,
+                            &rom_fmt,
+                            D2D_RECT_F {
+                                left: lyr_l,
+                                top: y_center - 43.0 * s + slide,
+                                right: lyr_r,
+                                bottom: y_center - 25.0 * s + slide,
+                            },
+                            rgba(1.0, 1.0, 1.0, prev_alpha * 0.72),
+                            font_key,
+                        );
+                    } else {
+                        self.draw_fitted_text(
+                            &prev_line.text,
+                            &fmt,
+                            D2D_RECT_F {
+                                left: lyr_l,
+                                top: y_center - 54.0 * s + slide,
+                                right: lyr_r,
+                                bottom: y_center - 24.0 * s + slide,
+                            },
+                            rgba(1.0, 1.0, 1.0, prev_alpha),
+                            font_key,
+                        );
+                    }
+                } else {
+                    let prev_txt = if mode == RomajiMode::Romaji {
+                        prev_line.romanized_text.as_deref().unwrap_or(&prev_line.text)
+                    } else {
+                        prev_line.text.as_str()
+                    };
+                    self.draw_fitted_text(
+                        prev_txt,
+                        &fmt,
+                        D2D_RECT_F {
+                            left: lyr_l,
+                            top: y_center - 54.0 * s + slide,
+                            right: lyr_r,
+                            bottom: y_center - 24.0 * s + slide,
+                        },
+                        rgba(1.0, 1.0, 1.0, prev_alpha),
+                        font_key,
+                    );
+                }
             }
         }
 
         let active_line = interlude.as_ref().unwrap_or(&snap.lyrics.lines[cur]);
         let has_rom = active_line.romanized_text.is_some();
-        let mode = snap.settings.romaji_mode;
 
         if active_idx.is_some() || interlude.is_some() {
             if has_rom && mode == RomajiMode::Both {
@@ -1531,21 +1580,59 @@ impl IslandRenderer {
             }
         } else {
             let fmt = self.fmt_card_dim.clone();
-            self.draw_fitted_text(
-                &active_line.text,
-                &fmt,
-                D2D_RECT_F {
-                    left: lyr_l,
-                    top: y_center - 20.0 * s,
-                    right: lyr_r,
-                    bottom: y_center + 22.0 * s,
-                },
-                rgba(1.0, 1.0, 1.0, 0.56),
-                font_key,
-            );
+            if has_rom && mode == RomajiMode::Both {
+                self.draw_fitted_text(
+                    &active_line.text,
+                    &fmt,
+                    D2D_RECT_F {
+                        left: lyr_l,
+                        top: y_center - 24.0 * s,
+                        right: lyr_r,
+                        bottom: y_center + 4.0 * s,
+                    },
+                    rgba(1.0, 1.0, 1.0, 0.56),
+                    font_key,
+                );
+                if let Some(rom) = active_line.romanized_text.as_deref() {
+                    let rom_fmt = self.fmt_card_romaji.clone();
+                    self.draw_fitted_text(
+                        rom,
+                        &rom_fmt,
+                        D2D_RECT_F {
+                            left: lyr_l,
+                            top: y_center + 4.0 * s,
+                            right: lyr_r,
+                            bottom: y_center + 28.0 * s,
+                        },
+                        rgba(accent.r, accent.g, accent.b, 0.56),
+                        font_key,
+                    );
+                }
+            } else {
+                let preview_txt = if has_rom && mode == RomajiMode::Romaji {
+                    active_line
+                        .romanized_text
+                        .as_deref()
+                        .unwrap_or(&active_line.text)
+                } else {
+                    active_line.text.as_str()
+                };
+                self.draw_fitted_text(
+                    preview_txt,
+                    &fmt,
+                    D2D_RECT_F {
+                        left: lyr_l,
+                        top: y_center - 20.0 * s,
+                        right: lyr_r,
+                        bottom: y_center + 22.0 * s,
+                    },
+                    rgba(1.0, 1.0, 1.0, 0.56),
+                    font_key,
+                );
+            }
         }
 
-        let mut next_top = 38.0;
+        let mut next_top = 36.0;
         if let (Some(backing), true) = (&active_line.background, active_idx.is_some()) {
             let top = if has_rom && mode == RomajiMode::Both { 32.0 } else { 16.0 };
             next_top = f32::max(next_top, top + 20.0);
@@ -1576,18 +1663,66 @@ impl IslandRenderer {
             };
             if let Some(next_line) = snap.lyrics.lines.get(next_idx) {
                 let fmt = self.fmt_card_dim.clone();
-                self.draw_fitted_text(
-                    &next_line.text,
-                    &fmt,
-                    D2D_RECT_F {
-                        left: lyr_l,
-                        top: y_center + next_top * s + slide,
-                        right: lyr_r,
-                        bottom: y_center + (next_top + 30.0) * s + slide,
-                    },
-                    rgba(1.0, 1.0, 1.0, 0.34),
-                    font_key,
-                );
+                if mode == RomajiMode::Both {
+                    if let Some(next_rom) = next_line.romanized_text.as_deref() {
+                        self.draw_fitted_text(
+                            &next_line.text,
+                            &fmt,
+                            D2D_RECT_F {
+                                left: lyr_l,
+                                top: y_center + next_top * s + slide,
+                                right: lyr_r,
+                                bottom: y_center + (next_top + 21.0) * s + slide,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.36),
+                            font_key,
+                        );
+                        let rom_fmt = self.fmt_card_romaji.clone();
+                        self.draw_fitted_text(
+                            next_rom,
+                            &rom_fmt,
+                            D2D_RECT_F {
+                                left: lyr_l,
+                                top: y_center + (next_top + 19.0) * s + slide,
+                                right: lyr_r,
+                                bottom: y_center + (next_top + 37.0) * s + slide,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.28),
+                            font_key,
+                        );
+                    } else {
+                        self.draw_fitted_text(
+                            &next_line.text,
+                            &fmt,
+                            D2D_RECT_F {
+                                left: lyr_l,
+                                top: y_center + next_top * s + slide,
+                                right: lyr_r,
+                                bottom: y_center + (next_top + 30.0) * s + slide,
+                            },
+                            rgba(1.0, 1.0, 1.0, 0.34),
+                            font_key,
+                        );
+                    }
+                } else {
+                    let next_txt = if mode == RomajiMode::Romaji {
+                        next_line.romanized_text.as_deref().unwrap_or(&next_line.text)
+                    } else {
+                        next_line.text.as_str()
+                    };
+                    self.draw_fitted_text(
+                        next_txt,
+                        &fmt,
+                        D2D_RECT_F {
+                            left: lyr_l,
+                            top: y_center + next_top * s + slide,
+                            right: lyr_r,
+                            bottom: y_center + (next_top + 30.0) * s + slide,
+                        },
+                        rgba(1.0, 1.0, 1.0, 0.34),
+                        font_key,
+                    );
+                }
             }
         }
     }
@@ -2726,8 +2861,9 @@ impl IslandRenderer {
                                 accent,
                             );
                         }
-                        PillStyle::Lyrics => {
-                            let text_l = 44.0 * s;
+                        PillStyle::Lyrics | PillStyle::Karaoke => {
+                            let is_karaoke_pill = snap.settings.pill_style == PillStyle::Karaoke;
+                            let text_l = if is_karaoke_pill { 48.0 * s } else { 44.0 * s };
                             let text_r = (wf - 36.0 * s).max(text_l + 40.0);
 
                             if snap.loading_lyrics {
@@ -2754,11 +2890,10 @@ impl IslandRenderer {
                                     },
                                     rgba(1.0, 1.0, 1.0, 0.72),
                                 );
-                            } else if let Some(line) =
-                                interlude_line(&snap.lyrics.lines, effective_ms)
-                                    .as_ref()
-                                    .or_else(|| active_idx.map(|i| &snap.lyrics.lines[i]))
-                            {
+                            } else if let Some(line) = {
+                                let interlude = interlude_line(&snap.lyrics.lines, effective_ms);
+                                interlude.or_else(|| active_idx.map(|i| snap.lyrics.lines[i].clone()))
+                            } {
                                 let has_rom = line.romanized_text.is_some();
                                 let mode = snap.settings.romaji_mode;
                                 let font_key = snap.settings.lyrics_font_px;
@@ -2766,8 +2901,20 @@ impl IslandRenderer {
                                     (1.0 - snap.lyric_slide_px / 26.0).clamp(0.0, 1.0);
                                 let pill_enter_alpha = 0.25 + 0.75 * pill_enter_t;
                                 let pill_slide = snap.lyric_slide_px * 0.42 * s;
+                                let is_interlude = interlude_line(&snap.lyrics.lines, effective_ms).is_some();
+                                let next_line = if is_karaoke_pill {
+                                    let next_idx = if is_interlude {
+                                        active_idx.map(|i| i + 1).unwrap_or(0)
+                                    } else {
+                                        active_idx.map(|i| i + 1).unwrap_or(1)
+                                    };
+                                    snap.lyrics.lines.get(next_idx)
+                                } else {
+                                    None
+                                };
+                                let stacked = has_rom && mode == RomajiMode::Both;
 
-                                if has_rom && mode == RomajiMode::Both {
+                                if stacked {
                                     let r1 = D2D_RECT_F {
                                         left: text_l,
                                         top: 4.0 * s + pill_slide,
@@ -2802,7 +2949,7 @@ impl IslandRenderer {
                                             left: text_l,
                                             top: 25.0 * s + pill_slide,
                                             right: text_r,
-                                            bottom: 48.0 * s + pill_slide,
+                                            bottom: 47.0 * s + pill_slide,
                                         };
                                         if let Some(rlayout) = Self::get_or_build_layout(
                                             &self.dwrite_factory,
@@ -2837,12 +2984,13 @@ impl IslandRenderer {
                                     } else {
                                         (line.text.as_str(), line.words.as_slice())
                                     };
+                                    let has_bottom_slot = is_karaoke_pill || line.background.is_some();
                                     let r1 = D2D_RECT_F {
                                         left: text_l,
-                                        top: 2.0 + pill_slide,
+                                        top: (if is_karaoke_pill { 5.0 * s } else { 2.0 }) + pill_slide,
                                         right: text_r,
-                                        bottom: (if line.background.is_some() {
-                                            hf * 0.55
+                                        bottom: (if has_bottom_slot {
+                                            hf * 0.54
                                         } else {
                                             hf - 2.0
                                         }) + pill_slide,
@@ -2871,29 +3019,57 @@ impl IslandRenderer {
                                         );
                                     }
                                 }
-                                if let Some(backing) = &line.background {
-                                    let stacked = has_rom && mode == RomajiMode::Both;
-                                    let rect = D2D_RECT_F {
-                                        left: text_l,
-                                        top: (if stacked { 46.0 * s } else { hf * 0.55 }) + pill_slide,
-                                        right: text_r,
-                                        bottom: hf - 3.0 * s + pill_slide,
-                                    };
+
+                                // Smart bottom slot:
+                                // - In Karaoke pill: shows active backing vocal while it is being sung,
+                                //   otherwise seamlessly shows the upcoming Next line preview.
+                                // - In standard Lyrics pill: shows backing vocal whenever present.
+                                let backing_active = line.background.as_deref().filter(|b| {
+                                    !is_karaoke_pill
+                                        || (effective_ms >= b.start_ms - 150
+                                            && effective_ms <= b.end_ms + 250)
+                                });
+                                let bottom_rect = D2D_RECT_F {
+                                    left: text_l,
+                                    top: (if stacked { 48.0 * s } else { hf * 0.54 }) + pill_slide,
+                                    right: text_r,
+                                    bottom: hf - 4.0 * s + pill_slide,
+                                };
+                                if let Some(backing) = backing_active {
                                     let fmt = self.fmt_pill_romaji.clone();
                                     self.draw_backing_vocal(
                                         backing,
                                         effective_ms,
-                                        rect,
+                                        bottom_rect,
                                         &fmt,
                                         snap.settings,
                                         s,
                                         snap.anim_time_sec,
                                         pill_enter_alpha,
                                     );
+                                } else if let Some(next) = next_line {
+                                    let next_txt = if mode == RomajiMode::Original {
+                                        next.text.as_str()
+                                    } else {
+                                        next.romanized_text.as_deref().unwrap_or(&next.text)
+                                    };
+                                    let fmt = self.fmt_pill_romaji.clone();
+                                    self.draw_fitted_text(
+                                        next_txt,
+                                        &fmt,
+                                        bottom_rect,
+                                        rgba(1.0, 1.0, 1.0, 0.44 * pill_enter_alpha),
+                                        font_key,
+                                    );
                                 }
                             } else if let Some(first) = snap.lyrics.lines.first() {
+                                let first_txt = if snap.settings.romaji_mode == RomajiMode::Romaji {
+                                    first.romanized_text.as_deref().unwrap_or(&first.text)
+                                } else {
+                                    first.text.as_str()
+                                };
                                 self.draw_plain_text(
-                                    &format!("♪ {}", first.text),
+                                    &format!("♪ {first_txt}"),
                                     &self.fmt_pill_lyric,
                                     D2D_RECT_F {
                                         left: text_l,

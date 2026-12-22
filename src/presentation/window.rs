@@ -379,6 +379,7 @@ fn repaint_now(hwnd: HWND) {
         } else {
             match settings.pill_style {
                 PillStyle::Lyrics => 460.0,
+                PillStyle::Karaoke => 480.0,
                 PillStyle::MinimalArt => 260.0,
             }
         };
@@ -394,10 +395,17 @@ fn repaint_now(hwnd: HWND) {
                         (false, false) => 44.0,
                     }
                 }
+                PillStyle::Karaoke => {
+                    if has_stacked_romaji {
+                        78.0
+                    } else {
+                        64.0
+                    }
+                }
                 PillStyle::MinimalArt => 40.0,
             }
         };
-        let closed_r = closed_h * 0.5;
+        let closed_r = (closed_h * 0.5_f32).min(28.0);
 
         // Docked expanded: 580x192 body + 16px ears = 612x195.
         // Floating expanded: 580x192 rounded card + 1.5px pad on each side = 583x195.

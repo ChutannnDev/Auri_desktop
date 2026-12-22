@@ -10,10 +10,11 @@
 | --- | --- | --- | --- |
 | **Music Player (Spotify / SMTC)** | Built | Zero-login Windows SMTC detection, album art, adaptive accent color, Prev / Play-Pause / Next, click & drag progress-bar seeking | `src/infrastructure/smtc_adapter.rs` |
 | **Realtime Synced Lyrics (Karaoke)** | Built | Prioritizes Spotify's own lyrics via the Spicetify bridge in Auto mode; otherwise queries AMLL TTML DB, Kugou (KRC), NetEase (YRC/LRC), QQ Music, LRCLIB, and Musixmatch in parallel; ranked by sync/instrumental, title match, non-conflicting timing, word/syllable timing, lyric accuracy, artist match, non-credit content, cross-source support, word splitting, and provider tie-breaker; global (`-10s`..`+10s`) and per-song (`-10s`..`+10s`) offsets | `src/domain/matching.rs`, `src/domain/lrc.rs`, `src/domain/ttml.rs`, `src/infrastructure/*_adapter.rs` |
-| **Offline JP / KR / ZH Romanization** | Built | Local Romaji (`kakasi`), Korean Revised Romanization, Chinese Pinyin (`pinyin`), `Both / Romaji / Orig` toggle | `src/infrastructure/romanizer_adapter.rs` |
+| **Offline JP / KR / ZH Romanization** | Built | Context-aware Japanese lyric kanji/particle romaji (`kakasi` + lyric disambiguation), Korean Revised Romanization with phonological assimilation (liaison, nasalization, liquidization, aspiration, palatalization), Chinese Pinyin with polyphone (多音字) disambiguation, per-word provider romaji validation/patching, `Both / Romaji / Orig` toggle | `src/infrastructure/romanizer_adapter.rs`, `src/domain/lrc.rs` |
 | **Topmost Fullscreen Priority** | Built | `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE` + 1s watchdog; floats over fullscreen browsers & borderless games without stealing focus; `Ctrl+Alt+L` click-through lock | `src/presentation/window.rs` |
 | **Komo-Style Island & Settings UI** | Built | Closed pill (`Lyrics`, `Title`, `Minimal`) + Expanded island (`Side-by-Side`, `Lyrics Stage`, `Compact`), `Animated` / `Ambient` / `Solid` backgrounds, `Top` / `Bottom` / `Floating` positions, resizable borderless Settings window with interactive sliders & tooltips | `src/presentation/renderer.rs`, `src/presentation/settings_window.rs`, `src/presentation/monitors.rs`, `src/presentation/tray.rs` |
 | **Flexible Startup & Media Watcher** | Built | `Off`, `On Windows`, and `When media plays` (headless `auri.exe --watch` launcher that starts Auri whenever Spotify opens or media plays) | `src/infrastructure/startup_registry.rs`, `src/infrastructure/single_instance.rs` |
+| **Local & Custom TTML Lyrics Library** | Planned | Hybrid per-word calibrated `.ttml` library: on-demand local folder (`%APPDATA%\Auri\lyrics\`) + optional GitHub repo (`auri-lyrics-db`) with `index.jsonl` fetch on-demand and Python forced-alignment generator (`tools/make_ttml.py`) | *Planned* |
 | **Realtime Video Subtitles / Captions** | Planned | Live captions/subtitles for YouTube, streams, and local videos inside the island or floating subtitle strip | *Planned* |
 
 ---
@@ -35,8 +36,25 @@ Auri adopts the **Komo Island** spatial model with scalable sizing (`50%`–`250
 
 ---
 
-## 3 · Incoming Feature — Realtime Video Subtitles / Captions
+## 3 · Incoming Features
 
+### A. Local & Custom TTML Lyrics Library (Per-Word Calibrated Live Lyrics)
+Planned hybrid system for high-precision per-word karaoke timing without bloating the installer or runtime footprint:
+- **Hybrid Architecture**:
+  1. **Local Folder (`%APPDATA%\Auri\lyrics\`) — Highest Priority**: On-demand lookup (`< 1 ms`, `~0 MB` idle RAM) matching `Artist - Title.ttml` / `.lrc`. Ideal for personal collections and instant local testing before publishing.
+  2. **Custom GitHub TTML DB (`auri-lyrics-db`) — On-Demand Fetch**: Public GitHub repository storing calibrated `.ttml` files plus a lightweight `index.jsonl` (~100 KB per 1,000 songs). Auri downloads only the single `.ttml` for the playing track via `raw.githubusercontent.com` / `cdn.jsdelivr.net` and caches it locally — keeping the installer small (~4.5 MB) while delivering new/updated timings to all users automatically without app updates.
+- **Source Priority**: `Local Folder` → `Custom GitHub TTML DB` → `Spotify Bridge (Spicetify) & Online Sources (AMLL, Kugou, NetEase, QQ Music, LRCLIB, Musixmatch)`.
+- **TTML Format**: Standard AMLL-compatible `.ttml` (`src/domain/ttml.rs`) with `<p begin end>`, per-word `<span begin end>`, optional `<span ttm:role="x-roman">`, and `<span ttm:role="x-bg">`.
+- **Per-Word Calibration Workflow (`tools/make_ttml.py`)**:
+  - Input: audio file (`.mp3` / `.wav` / `.flac`) + lyrics text (`.txt`).
+  - Optional vocal separation (`demucs`) for dense instrumentals → word-level forced alignment (`stable-ts` / Whisper, supporting JP/KR/EN/ID/ZH) → automatic export to Auri-compatible `.ttml` → optional fine-tuning in AMLL TTML Tool.
+- **Footprint**: 1 `.ttml` ≈ 5–25 KB (1,000 songs ≈ 10–25 MB on disk; `< 1 ms` parse in Rust; zero startup scan of file contents).
+- **Rollout Phases**:
+  1. **Phase 1**: Python forced-alignment TTML generator (`tools/make_ttml.py`).
+  2. **Phase 2**: Local Lyrics Adapter (`%APPDATA%\Auri\lyrics\`) + Settings folder shortcut.
+  3. **Phase 3**: Custom GitHub TTML DB Adapter (`index.jsonl` + on-demand `.ttml` fetch & local cache).
+
+### B. Realtime Video Subtitles / Captions
 Planned next major milestone:
 - **Goal**: Display live, low-latency subtitles/captions in the Dynamic Island (or a bottom/top subtitle pill) while watching videos in Chrome, Edge, YouTube, Twitch, or local media players.
 - **Planned Approach (Lightweight-First)**:
