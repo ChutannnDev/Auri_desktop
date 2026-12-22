@@ -1622,8 +1622,8 @@ impl SettingsWinController {
         info: &'static str,
     ) {
         let s = self.scale;
-        let icon_d = 14.0 * s;
-        let icon_gap = 6.0 * s;
+        let icon_d = 11.0 * s;
+        let icon_gap = 5.0 * s;
         let max_text_w = (right - left - icon_d - icon_gap - 2.0 * s).max(20.0 * s);
 
         let text_w = unsafe {
@@ -1654,8 +1654,13 @@ impl SettingsWinController {
         let act = SettingsAction::InfoTip(info);
         let hov = self.hovered == Some(act);
         let cx = left + text_w + icon_gap + icon_d * 0.5;
-        let cy = top + 17.0 * s;
+        let cy = top + 17.5 * s;
         let r = icon_d * 0.5;
+        let col = if hov {
+            rgba(1.0, 1.0, 1.0, 0.58)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.34)
+        };
         unsafe {
             self.dc_rt.DrawEllipse(
                 &D2D1_ELLIPSE {
@@ -1663,35 +1668,41 @@ impl SettingsWinController {
                     radiusX: r,
                     radiusY: r,
                 },
-                self.set_brush(if hov {
-                    rgba(1.0, 1.0, 1.0, 0.45)
-                } else {
-                    rgba(1.0, 1.0, 1.0, 0.26)
-                }),
-                1.0 * s,
+                self.set_brush(col),
+                0.95 * s,
+                None,
+            );
+            // Matte vector "i" centered inside the ring (pixel-aligned at every DPI)
+            self.dc_rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx,
+                        y: cy - 2.2 * s,
+                    },
+                    radiusX: 0.75 * s,
+                    radiusY: 0.75 * s,
+                },
+                self.set_brush(col),
+            );
+            self.dc_rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx,
+                    y: cy - 0.5 * s,
+                },
+                D2D_POINT_2F {
+                    x: cx,
+                    y: cy + 2.7 * s,
+                },
+                self.set_brush(col),
+                1.1 * s,
                 None,
             );
         }
-        self.draw_text(
-            "i",
-            &self.fmt_tooltip,
-            D2D_RECT_F {
-                left: cx - r,
-                top: cy - r - 0.5 * s,
-                right: cx + r,
-                bottom: cy + r,
-            },
-            if hov {
-                rgba(1.0, 1.0, 1.0, 0.68)
-            } else {
-                rgba(1.0, 1.0, 1.0, 0.46)
-            },
-        );
         self.hits.push(SettingsHit {
-            left: cx - r - 3.0 * s,
-            top: cy - r - 3.0 * s,
-            right: cx + r + 3.0 * s,
-            bottom: cy + r + 3.0 * s,
+            left: cx - r - 4.0 * s,
+            top: cy - r - 4.0 * s,
+            right: cx + r + 4.0 * s,
+            bottom: cy + r + 4.0 * s,
             action: act,
         });
     }
