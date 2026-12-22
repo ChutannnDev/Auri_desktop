@@ -319,10 +319,10 @@ fn repaint_now(hwnd: HWND) {
             ui.dirty = true;
         }
 
-        let is_sliding = ui.lyric_slide_px.abs() > 0.25;
+        let is_sliding = ui.lyric_slide_px.abs() > 0.08;
         if is_sliding {
-            ui.lyric_slide_px *= (-dt * 9.5).exp();
-            if ui.lyric_slide_px.abs() <= 0.25 {
+            ui.lyric_slide_px *= (-dt * 6.2).exp();
+            if ui.lyric_slide_px.abs() <= 0.08 {
                 ui.lyric_slide_px = 0.0;
             }
         }
@@ -378,8 +378,7 @@ fn repaint_now(hwnd: HWND) {
             112.0
         } else {
             match settings.pill_style {
-                PillStyle::Lyrics => 460.0,
-                PillStyle::Karaoke => 480.0,
+                PillStyle::Lyrics | PillStyle::Karaoke => 460.0,
                 PillStyle::MinimalArt => 260.0,
             }
         };
@@ -397,15 +396,15 @@ fn repaint_now(hwnd: HWND) {
                 }
                 PillStyle::Karaoke => {
                     if has_stacked_romaji {
-                        78.0
+                        58.0
                     } else {
-                        64.0
+                        48.0
                     }
                 }
                 PillStyle::MinimalArt => 40.0,
             }
         };
-        let closed_r = (closed_h * 0.5_f32).min(28.0);
+        let closed_r = closed_h * 0.5_f32;
 
         // Docked expanded: 580x192 body + 16px ears = 612x195.
         // Floating expanded: 580x192 rounded card + 1.5px pad on each side = 583x195.
