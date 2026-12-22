@@ -1110,6 +1110,9 @@ fn should_attach_to_prev(
 /// Expanded to kana before morphological analysis so verb stems conjugate naturally
 /// (e.g. `踠いているんだろう？` -> `もがいているんだろう？` -> `mogaite iru ndarou?`).
 const JA_RARE_KANJI: &[(&str, &str)] = &[
+    ("音圧", "おんあつ "),
+    ("見做", "みな"),
+    ("看做", "みな"),
     ("藻掻", "もが"),
     ("踠", "もが"),
     ("彷徨", "さまよ"),
@@ -1205,6 +1208,62 @@ fn normalize_rare_ja_kanji(text: &str) -> String {
     out
 }
 
+/// Fallback Katakana readings for individual kanji whose IPADIC reading is `"*"` (UNK/suffix).
+fn ja_unk_kanji_kana(ch: char) -> Option<&'static str> {
+    match ch {
+        '圧' => Some("アツ"),
+        '做' | '為' => Some("ナ"),
+        '迄' => Some("マデ"),
+        '儘' | '侭' => Some("ママ"),
+        '只' | '唯' => Some("タダ"),
+        '尚' | '猶' => Some("ナオ"),
+        '筈' => Some("ハズ"),
+        '甦' => Some("ヨミガエ"),
+        '唄' => Some("ウタ"),
+        '翔' => Some("カ"),
+        '堕' | '墜' => Some("オ"),
+        '焔' => Some("ホノオ"),
+        '燼' => Some("ジン"),
+        '屑' => Some("クズ"),
+        '騙' => Some("ダマ"),
+        '欺' => Some("アザム"),
+        '齧' => Some("カジ"),
+        '呑' => Some("ノ"),
+        '吠' => Some("ホ"),
+        '轟' => Some("トドロ"),
+        '朽' => Some("ク"),
+        '暴' => Some("アバ"),
+        '癒' => Some("イヤ"),
+        '痕' => Some("アト"),
+        '骸' => Some("ムクロ"),
+        '屍' => Some("シカバネ"),
+        '檻' => Some("オリ"),
+        '牙' => Some("キバ"),
+        '鱗' => Some("ウロコ"),
+        '罠' => Some("ワナ"),
+        '睨' => Some("ニラ"),
+        '覗' => Some("ノゾ"),
+        _ => None,
+    }
+}
+
+fn fallback_surface_kana(surface: &str) -> String {
+    let mut out = String::with_capacity(surface.len() * 2);
+    for ch in surface.chars() {
+        if let Some(k) = ja_unk_kanji_kana(ch) {
+            out.push_str(k);
+        } else {
+            let code = ch as u32;
+            if (0x3041..=0x3096).contains(&code) {
+                out.push(char::from_u32(code + 0x60).unwrap_or(ch));
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 pub fn romanize_japanese(text: &str) -> String {
     let normalized = normalize_rare_ja_kanji(text);
     let Some(segmenter) = ja_segmenter() else {
@@ -1245,7 +1304,7 @@ pub fn romanize_japanese(text: &str) -> String {
         } else if pron != "*" && !pron.is_empty() {
             pron.to_string()
         } else {
-            hiragana_to_katakana(surface)
+            fallback_surface_kana(surface)
         };
 
         let attach = words.last().is_some_and(|(prev_kana, prev_pos)| {
@@ -1385,6 +1444,14 @@ mod tests {
             "mogaite iru ndarou？"
         );
         assert_eq!(romanize_japanese("儚い夢"), "hakanai yume");
+        assert_eq!(
+            romanize_japanese("見做さないでいただきたい"),
+            "minasanaide itadakitai"
+        );
+        assert_eq!(
+            romanize_japanese("音圧うならせ論破"),
+            "on atsu unarase ronpa"
+        );
         // Multi-kanji compound containing 君 should NOT be broken into kimi
         let compound = romanize_japanese("君臨");
         assert!(compound.contains("kun"), "expected kunrin, got {compound}");
