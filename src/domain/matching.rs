@@ -17,7 +17,22 @@ const LINE_KEY_CHARS: usize = 6;
 
 fn strip_feat_suffix(title: &str) -> &str {
     let lower = title.to_ascii_lowercase();
-    for marker in [" (feat.", " (ft.", " [feat.", " [ft.", " - remaster", " (remaster"] {
+    for marker in [
+        " (feat.",
+        " (ft.",
+        " [feat.",
+        " [ft.",
+        " - remaster",
+        " (remaster",
+        " - from \"",
+        " - from '",
+        " - from ",
+        " (from \"",
+        " (from '",
+        " (from ",
+        " [from \"",
+        " [from ",
+    ] {
         if let Some(pos) = lower.find(marker) {
             return title[..pos].trim();
         }
@@ -406,6 +421,16 @@ fn edits(title: &str) -> Vec<usize> {
     found
 }
 
+/// True when the track title explicitly names an instrumental / off-vocal / karaoke edit.
+pub fn is_instrumental_title(title: &str) -> bool {
+    edits(title).into_iter().any(|idx| {
+        matches!(
+            EDIT_MARKERS.get(idx).copied(),
+            Some(&["instrumental"] | &["inst"] | &["off", "vocal"] | &["karaoke"])
+        )
+    })
+}
+
 /// A language release shares its name and length with the original, but not its words; a cover
 /// or an edit shares the words, but not their timing.
 pub fn same_version(a: &str, b: &str) -> bool {
@@ -439,7 +464,15 @@ pub fn sung_language(rec: &LyricsRecord) -> Option<SongLanguage> {
 /// Removes lyrics for another release of the track. A source can mislabel a language release,
 /// so the script of the words is checked too.
 pub fn drop_other_versions(title: &str, mut records: Vec<LyricsRecord>) -> Vec<LyricsRecord> {
+    let want_instrumental = is_instrumental_title(title);
     records.retain(|r| {
+        if want_instrumental && !r.instrumental {
+            // An instrumental track must not inherit unnamed vocal lyrics from the main track.
+            return r
+                .track_name
+                .as_deref()
+                .is_some_and(|name| same_version(title, name));
+        }
         r.track_name
             .as_deref()
             .is_none_or(|name| same_version(title, name))
@@ -1115,6 +1148,20 @@ mod tests {
         };
         let kept = drop_other_versions("Song", vec![named("Song\u{FF08}AI\u{FF09}"), named("Song")]);
         assert_eq!(kept.len(), 1);
+
+        // Soundtrack origin tag `- From "K - On !!"` strips cleanly for search & matching,
+        // while `- Instrumental` drops unnamed vocal lyrics from the main track.
+        assert_eq!(
+            search_query_parts(r#"Utauyo !! Miracle - From "K - On !!""#, "Ho - Kago Tea Time").0,
+            "Utauyo !! Miracle"
+        );
+        assert!(is_instrumental_title("Utauyo !! Miracle - Instrumental"));
+        assert!(!is_instrumental_title(r#"Utauyo !! Miracle - From "K - On !!""#));
+        let inst_kept = drop_other_versions(
+            "Utauyo !! Miracle - Instrumental",
+            vec![lrc(LyricsSource::Netease, 0)],
+        );
+        assert!(inst_kept.is_empty());
         assert_eq!(kept[0].track_name.as_deref(), Some("Song"));
     }
 
