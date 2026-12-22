@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -1059,6 +1059,11 @@ impl IslandRenderer {
                     }
                 }
                 BgEffect::Animated => {
+                    let cx = (bounds.left + bounds.right) * 0.5;
+                    let cy = (bounds.top + bounds.bottom) * 0.5;
+                    let diag = w.hypot(h);
+
+                    // 1. Lively counter-rotating blurred album-art mesh (or deep tinted base)
                     if let Some(bg_bmp) = &self.cached_bg_bmp {
                         let rot_around = |angle: f32, cx: f32, cy: f32| -> Matrix3x2 {
                             let (sin_a, cos_a) = angle.sin_cos();
@@ -1072,26 +1077,21 @@ impl IslandRenderer {
                             }
                         };
 
-                        let cx = (bounds.left + bounds.right) * 0.5;
-                        let cy = (bounds.top + bounds.bottom) * 0.5;
-                        let diag = w.hypot(h);
-
-                        // Pure album-art color mesh: two slow, silky counter-rotating blurred cover layers
-                        // Sized so their inscribed circles always cover the full bounds at any angle.
+                        let breath = 1.0 + 0.09 * (t * 0.62).sin();
                         let layers = [
                             (
-                                cx + w * 0.06 * (t * 0.21).sin(),
-                                cy + h * 0.08 * (t * 0.17).cos(),
-                                diag * 1.55,
-                                t * 0.14,
+                                cx + w * 0.14 * (t * 0.55).sin(),
+                                cy + h * 0.16 * (t * 0.44).cos(),
+                                diag * 1.50 * breath,
+                                t * 0.42,
                                 1.0 * opacity,
                             ),
                             (
-                                cx - w * 0.10 * (t * 0.19 + 1.2).cos(),
-                                cy + h * 0.12 * (t * 0.15 + 0.6).sin(),
-                                diag * 1.65,
-                                -t * 0.10 + 2.1,
-                                0.48 * opacity,
+                                cx - w * 0.18 * (t * 0.48 + 1.2).cos(),
+                                cy + h * 0.18 * (t * 0.39 + 0.6).sin(),
+                                diag * 1.62 * (2.0 - breath),
+                                -t * 0.34 + 2.1,
+                                0.58 * opacity,
                             ),
                         ];
 
@@ -1118,11 +1118,121 @@ impl IslandRenderer {
                         let (br, bg, bb) = palette[2];
                         self.dc_rt.FillRectangle(
                             &bounds,
-                            self.set_brush(rgba(br * 0.34, bg * 0.34, bb * 0.42, 0.96 * opacity)),
+                            self.set_brush(rgba(br * 0.28, bg * 0.28, bb * 0.36, 0.96 * opacity)),
                         );
                     }
 
-                    // Light dark scrim so white karaoke lyrics stay crisp without muting cover colors
+                    // 2. Three luminous drifting aurora orbs (always visibly alive)
+                    let (p0r, p0g, p0b) = palette[0];
+                    let (p1r, p1g, p1b) = palette[1];
+                    let orbs = [
+                        (
+                            cx + w * 0.38 * (t * 0.68).sin(),
+                            cy + h * 0.30 * (t * 0.52).cos(),
+                            w * (0.44 + 0.08 * (t * 0.90).sin()),
+                            h * (0.85 + 0.12 * (t * 0.72).cos()),
+                            accent.r,
+                            accent.g,
+                            accent.b,
+                            0.52 * opacity,
+                        ),
+                        (
+                            cx + w * 0.36 * (t * 0.54 + 2.2).cos(),
+                            cy + h * 0.34 * (t * 0.70 + 1.0).sin(),
+                            w * (0.40 + 0.07 * (t * 0.80 + 1.5).cos()),
+                            h * (0.80 + 0.12 * (t * 0.64).sin()),
+                            p1r,
+                            p1g,
+                            p1b,
+                            0.46 * opacity,
+                        ),
+                        (
+                            cx + w * 0.42 * (t * 0.86 + 4.1).sin(),
+                            cy + h * 0.26 * (t * 1.12).sin(),
+                            w * (0.34 + 0.06 * (t * 1.05).sin()),
+                            h * (0.72 + 0.10 * (t * 0.88).cos()),
+                            (p0r * 0.75 + 0.25).min(1.0),
+                            (p0g * 0.75 + 0.25).min(1.0),
+                            (p0b * 0.75 + 0.25).min(1.0),
+                            0.38 * opacity,
+                        ),
+                    ];
+
+                    for (ox, oy, rx, ry, cr, cg, cb, peak_a) in orbs {
+                        let stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: rgba(cr, cg, cb, peak_a),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 0.48,
+                                color: rgba(cr, cg, cb, peak_a * 0.34),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: rgba(cr, cg, cb, 0.0),
+                            },
+                        ];
+                        if let Ok(stop_col) = self.dc_rt.CreateGradientStopCollection(
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                                center: D2D_POINT_2F { x: ox, y: oy },
+                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                                radiusX: rx.max(24.0),
+                                radiusY: ry.max(24.0),
+                            };
+                            if let Ok(grad) = self
+                                .dc_rt
+                                .CreateRadialGradientBrush(&rprops, None, &stop_col)
+                            {
+                                self.dc_rt.FillRectangle(&bounds, &grad);
+                            }
+                        }
+                    }
+
+                    // 3. Soft liquid-glass silk shimmer sweeping across the surface
+                    let phase = (t * 0.24).fract();
+                    let sweep_x = bounds.left - w * 0.35 + (w * 1.70) * phase;
+                    let shimmer_stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba(1.0, 1.0, 1.0, 0.0),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.5,
+                            color: rgba(1.0, 1.0, 1.0, 0.14 * opacity),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba(1.0, 1.0, 1.0, 0.0),
+                        },
+                    ];
+                    if let Ok(stop_col) = self.dc_rt.CreateGradientStopCollection(
+                        &shimmer_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) {
+                        let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: D2D_POINT_2F {
+                                x: sweep_x - w * 0.22,
+                                y: bounds.top,
+                            },
+                            endPoint: D2D_POINT_2F {
+                                x: sweep_x + w * 0.22,
+                                y: bounds.bottom,
+                            },
+                        };
+                        if let Ok(grad) =
+                            self.dc_rt.CreateLinearGradientBrush(&lprops, None, &stop_col)
+                        {
+                            self.dc_rt.FillRectangle(&bounds, &grad);
+                        }
+                    }
+
+                    // Balanced dark scrim so white karaoke lyrics stay crisp & readable
                     self.dc_rt.FillRectangle(
                         &bounds,
                         self.set_brush(rgba(0.02, 0.02, 0.04, 0.18 * opacity)),
@@ -2979,9 +3089,7 @@ impl IslandRenderer {
                                         M31: text_cx * (1.0 - pill_scale),
                                         M32: active_cy * (1.0 - pill_scale),
                                     };
-                                    unsafe {
-                                        self.dc_rt.SetTransform(&mat);
-                                    }
+                                    self.dc_rt.SetTransform(&mat);
                                 }
 
                                 if stacked {
@@ -3093,9 +3201,7 @@ impl IslandRenderer {
                                 }
 
                                 if pill_scale < 0.999 {
-                                    unsafe {
-                                        self.dc_rt.SetTransform(&Matrix3x2::identity());
-                                    }
+                                    self.dc_rt.SetTransform(&Matrix3x2::identity());
                                 }
 
                                 // Smart bottom slot:
