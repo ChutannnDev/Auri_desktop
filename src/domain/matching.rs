@@ -17,7 +17,22 @@ const LINE_KEY_CHARS: usize = 6;
 
 fn strip_feat_suffix(title: &str) -> &str {
     let lower = title.to_ascii_lowercase();
-    for marker in [" (feat.", " (ft.", " [feat.", " [ft.", " - remaster", " (remaster"] {
+    for marker in [
+        " (feat.",
+        " (ft.",
+        " [feat.",
+        " [ft.",
+        " - remaster",
+        " (remaster",
+        " - from \"",
+        " - from '",
+        " - from ",
+        " (from \"",
+        " (from '",
+        " (from ",
+        " [from \"",
+        " [from ",
+    ] {
         if let Some(pos) = lower.find(marker) {
             return title[..pos].trim();
         }
@@ -30,26 +45,175 @@ fn primary_artist(artist: &str) -> &str {
 }
 
 /// Video/upload tags that are not part of a song title.
-const TITLE_NOISE: [&str; 16] = [
-    "official", "video", "audio", "lyric", "lyrics", "visualizer", "mv", "m/v", "hd", "hq",
-    "4k", "1080p", "720p", "explicit", "clean", "live",
+const TITLE_NOISE: [&str; 44] = [
+    "official", "video", "audio", "lyric", "lyrics", "visualizer", "mv", "m/v", "pv", "hd", "hq",
+    "4k", "uhd", "1080p", "720p", "60fps", "explicit", "clean", "live", "performance", "clip",
+    "stage", "fancam", "session", "sessions", "color", "coded", "karaoke", "320kbps", "kbps",
+    "mp3", "flac", "special", "practice", "dance", "relay", "band", "acoustic", "studio", "choom",
+    "직캠", "가사", "公式", "歌詞",
 ];
 const AUDIO_EXTENSIONS: [&str; 9] =
     [".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".wma", ".alac"];
 
-/// True when a bracketed part like `(Official Music Video)` only describes the upload.
+/// Known YouTube show/broadcast/sub tags inside brackets that are never part of a song title.
+const NOISE_PHRASES: [&str; 14] = [
+    "the first take", "it's live", "its live", "studio choom", "music bank", "inkigayo",
+    "m countdown", "music core", "killing voice", "tiny desk", "color coded", "eng sub",
+    "han/rom/eng", "kan/rom/eng",
+];
+
+/// True when a bracketed part like `(Official Music Video)`, `[Live Clip]`, or `[THE FIRST TAKE]`
+/// only describes the upload.
 fn is_noise_group(inner: &str) -> bool {
+    let lower = inner.trim().to_ascii_lowercase();
+    if NOISE_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
     let words: Vec<String> = inner
-        .split(|c: char| c.is_whitespace() || c == '-' || c == '|')
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '|' || c == '/' || c == '·')
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    !words.is_empty()
-        && words.iter().any(|w| TITLE_NOISE.contains(&w.as_str()) && w != "live")
-        && words.iter().all(|w| {
-            TITLE_NOISE.contains(&w.as_str())
-                || ["music", "the", "with", "version", "full", "remastered"].contains(&w.as_str())
-        })
+    let has_noise = words.iter().any(|w| TITLE_NOISE.contains(&w.as_str()));
+    let all_allowed = words.iter().all(|w| {
+        TITLE_NOISE.contains(&w.as_str())
+            || [
+                "music", "the", "with", "version", "ver", "ver.", "full", "remastered",
+                "remaster", "eng", "sub", "subs", "rom", "han", "kan", "cc", "track", "mood",
+                "sampler", "teaser", "shorts", "short", "edit", "mix",
+            ]
+            .contains(&w.as_str())
+    });
+    !words.is_empty() && has_noise && all_allowed
+}
+
+fn strip_trailing_mv_tags(title: &str) -> String {
+    let mut t = title.trim();
+    // Strip browser tab suffix ` - YouTube`.
+    if t.to_ascii_lowercase().ends_with(" - youtube") {
+        t = t[..t.len() - " - youtube".len()].trim();
+    }
+    // Drop trailing ` | ...`, ` // ...`, ` • ...` upload/show tags (loop for multiple segments).
+    loop {
+        let split = t
+            .rsplit_once(" | ")
+            .or_else(|| t.rsplit_once(" // "))
+            .or_else(|| t.rsplit_once(" • "));
+        let Some((left, right)) = split else {
+            break;
+        };
+        let r = right.to_ascii_lowercase();
+        let right_is_noise = is_noise_group(right)
+            || [
+                "official", "mv", "m/v", "pv", "live", "clip", "performance", "stage", "lyrics",
+                "audio", "video", "first take", "it's live", "its live", "studio choom", "colors",
+                "kbs", "mnet", "sbs", "mbc", "1thek", "music bank", "inkigayo", "countdown",
+                "4k", "hd", "sub", "fancam", "practice", "session", "tiny desk", "vevo",
+            ]
+            .iter()
+            .any(|k| r.contains(k));
+        if right_is_noise && !left.trim().is_empty() {
+            t = left.trim();
+        } else {
+            break;
+        }
+    }
+    // Strip trailing unbracketed upload suffixes like `Official MV`, `Live MV`, `M/V`, `MV`.
+    loop {
+        let lower = t.to_ascii_lowercase();
+        let mut stripped = None;
+        for suffix in [
+            " official music video",
+            " official live video",
+            " official live performance",
+            " official performance video",
+            " official lyric video",
+            " official video",
+            " official audio",
+            " official m/v",
+            " official mv",
+            " special clip",
+            " performance video",
+            " music video",
+            " lyric video",
+            " live performance",
+            " live video",
+            " live clip",
+            " live mv",
+            " m/v",
+            " mv",
+            " pv",
+        ] {
+            if lower.ends_with(suffix) && t.len() > suffix.len() {
+                stripped = Some(t[..t.len() - suffix.len()].trim());
+                break;
+            }
+        }
+        match stripped {
+            Some(next) if !next.is_empty() => t = next,
+            _ => break,
+        }
+    }
+    t.trim_matches(|c: char| matches!(c, '|' | '/' | '~' | '★' | '♪' | '♫' | '🎵' | '🎶' | '✨'))
+        .trim()
+        .to_string()
+}
+
+fn is_publisher_channel(artist: &str) -> bool {
+    let lower = artist.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    [
+        "smtown", "hybe", "bighit", "jyp", "yg entertainment", "starship", "1thek", "stone music",
+        "genie music", "kakao", "cube", "rbw", "wakeone", "pledis", "source music", "ador",
+        "belift", "the first take", "it's live", "its live", "studio choom", "kbs", "mnet", "sbs",
+        "mbc", "colors", "tiny desk", "npr music", "bbc radio", "vevo", "avex", "sony music",
+        "universal music", "warner music", "atlantic", "monstercat", "ncs", "trap nation",
+        "entertainment", "records", "labels", "music", "channel", "unknown artist", "unknown",
+        "various artists", "youtube",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+fn strip_alt_script_parens(artist: &str) -> String {
+    let trimmed = artist.trim();
+    if let Some((before, rest)) = trimmed.split_once('(') {
+        if rest.ends_with(')') && !before.trim().is_empty() {
+            return before.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_quoted_title(title: &str) -> Option<(String, String)> {
+    for (open, close) in [
+        ('"', '"'),
+        ('\'', '\''),
+        ('‘', '’'),
+        ('「', '」'),
+        ('『', '』'),
+        ('《', '》'),
+    ] {
+        let Some(start) = title.find(open) else {
+            continue;
+        };
+        let open_len = open.len_utf8();
+        let rest = &title[start + open_len..];
+        let Some(rel_end) = rest.find(close) else {
+            continue;
+        };
+        let left = title[..start].trim();
+        let quoted = rest[..rel_end].trim();
+        if !left.is_empty() && !quoted.is_empty() {
+            let clean_artist = strip_alt_script_parens(left);
+            if !clean_artist.is_empty() {
+                return Some((clean_artist, quoted.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn strip_noise_groups(title: &str) -> String {
@@ -105,20 +269,42 @@ pub fn clean_media_metadata(title: &str, artist: &str) -> (String, String) {
         }
         title = title.replace('_', " ");
     }
-    let mut title = strip_noise_groups(&title);
+    let mut title = strip_trailing_mv_tags(&strip_noise_groups(&title));
     let mut artist = clean_channel_artist(artist);
+    if matches!(
+        artist.to_ascii_lowercase().as_str(),
+        "unknown artist" | "unknown" | "various artists" | "youtube"
+    ) {
+        artist.clear();
+    }
 
-    if let Some((left, right)) = title.split_once(" - ").or_else(|| title.split_once(" – ")) {
-        let (left, right) = (left.trim().to_string(), right.trim().to_string());
-        if !left.is_empty() && !right.is_empty() {
-            if artist.is_empty() {
+    if let Some((left, right)) = title
+        .split_once(" - ")
+        .or_else(|| title.split_once(" – "))
+        .or_else(|| title.split_once(" — "))
+        .or_else(|| title.split_once(" / "))
+    {
+        let (left, right) = (strip_alt_script_parens(left), right.trim().to_string());
+        let right_is_number = !right.is_empty() && right.chars().all(|c| c.is_ascii_digit());
+        if !left.is_empty() && !right.is_empty() && !right_is_number {
+            if artist.is_empty() || is_publisher_channel(&artist) {
                 artist = left;
                 title = right;
             } else if names_match(&left, &artist) {
+                if left.len() < artist.len() {
+                    artist = left;
+                }
                 title = right;
             }
         }
+    } else if artist.is_empty() || is_publisher_channel(&artist) {
+        if let Some((parsed_artist, parsed_title)) = extract_quoted_title(&title) {
+            artist = parsed_artist;
+            title = parsed_title;
+        }
     }
+    // Re-strip any trailing MV tag revealed after splitting `Artist - Song MV`.
+    title = strip_trailing_mv_tags(&strip_noise_groups(&title));
     (title, artist)
 }
 
@@ -235,6 +421,16 @@ fn edits(title: &str) -> Vec<usize> {
     found
 }
 
+/// True when the track title explicitly names an instrumental / off-vocal / karaoke edit.
+pub fn is_instrumental_title(title: &str) -> bool {
+    edits(title).into_iter().any(|idx| {
+        matches!(
+            EDIT_MARKERS.get(idx).copied(),
+            Some(&["instrumental"] | &["inst"] | &["off", "vocal"] | &["karaoke"])
+        )
+    })
+}
+
 /// A language release shares its name and length with the original, but not its words; a cover
 /// or an edit shares the words, but not their timing.
 pub fn same_version(a: &str, b: &str) -> bool {
@@ -268,7 +464,15 @@ pub fn sung_language(rec: &LyricsRecord) -> Option<SongLanguage> {
 /// Removes lyrics for another release of the track. A source can mislabel a language release,
 /// so the script of the words is checked too.
 pub fn drop_other_versions(title: &str, mut records: Vec<LyricsRecord>) -> Vec<LyricsRecord> {
+    let want_instrumental = is_instrumental_title(title);
     records.retain(|r| {
+        if want_instrumental && !r.instrumental {
+            // An instrumental track must not inherit unnamed vocal lyrics from the main track.
+            return r
+                .track_name
+                .as_deref()
+                .is_some_and(|name| same_version(title, name));
+        }
         r.track_name
             .as_deref()
             .is_none_or(|name| same_version(title, name))
@@ -433,6 +637,73 @@ pub fn same_timing(a: &[LyricLine], b: &[LyricLine]) -> bool {
     agrees(&line_keys(a), &line_keys(b), SAME_RECORDING_MS)
 }
 
+/// Shifts a line and all of its word/romanized/backing timestamps by `delta_ms`.
+fn shift_line(line: &mut LyricLine, delta_ms: i64) {
+    line.start_ms = (line.start_ms + delta_ms).max(0);
+    if line.end_ms > 0 {
+        line.end_ms = (line.end_ms + delta_ms).max(line.start_ms);
+    }
+    for w in &mut line.words {
+        w.start_ms = (w.start_ms + delta_ms).max(0);
+        w.end_ms = (w.end_ms + delta_ms).max(w.start_ms);
+    }
+    for w in &mut line.romanized_words {
+        w.start_ms = (w.start_ms + delta_ms).max(0);
+        w.end_ms = (w.end_ms + delta_ms).max(w.start_ms);
+    }
+    if let Some(bg) = line.background.as_deref_mut() {
+        shift_line(bg, delta_ms);
+    }
+}
+
+/// Aligns `lines` (including word/syllable timings) to a trusted `reference` (e.g. Spotify's
+/// own synced lyrics) by applying the median timestamp offset across matched lines.
+/// Returns the shift applied in milliseconds, or `0` if no consistent offset was found.
+pub fn align_lyrics_to_reference(lines: &mut [LyricLine], reference: &[LyricLine]) -> i64 {
+    const MAX_SHIFT_MS: i64 = 15_000;
+    const MIN_SHIFT_MS: i64 = 40;
+    const CONSISTENCY_MS: i64 = 1_500;
+
+    let src = line_keys(lines);
+    let ref_keys = line_keys(reference);
+    if src.len() < 3 || ref_keys.len() < 3 {
+        return 0;
+    }
+
+    let mut deltas = Vec::new();
+    for (key, src_start) in &src {
+        let nearest = ref_keys
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, ref_start)| ref_start - src_start)
+            .min_by_key(|d| d.abs());
+        if let Some(delta) = nearest {
+            if delta.abs() <= MAX_SHIFT_MS {
+                deltas.push(delta);
+            }
+        }
+    }
+
+    if deltas.len() < 3 {
+        return 0;
+    }
+    deltas.sort_unstable();
+    let median = deltas[deltas.len() / 2];
+
+    let consistent = deltas
+        .iter()
+        .filter(|&&d| (d - median).abs() <= CONSISTENCY_MS)
+        .count();
+    if consistent * 2 <= deltas.len() || median.abs() < MIN_SHIFT_MS {
+        return 0;
+    }
+
+    for line in lines.iter_mut() {
+        shift_line(line, median);
+    }
+    median
+}
+
 /// More opening lines than this missing is a skipped intro, not a different line split.
 const INTRO_EXTRA_LINES: usize = 3;
 
@@ -445,7 +716,18 @@ pub fn has_missing_intro(full: &[LyricLine], other: &[LyricLine]) -> bool {
             .position(|(k, s)| k == key && (s - start).abs() <= SAME_RECORDING_MS)?;
         Some((i, at))
     });
-    shared.is_some_and(|(in_full, in_other)| in_full >= in_other + INTRO_EXTRA_LINES)
+    let Some((in_full, in_other)) = shared else {
+        return false;
+    };
+    if in_full >= in_other + INTRO_EXTRA_LINES {
+        return true;
+    }
+    // Even 1–2 extra opening lines count as a skipped intro when they start well before `other`.
+    in_full > in_other
+        && full
+            .first()
+            .zip(other.first())
+            .is_some_and(|((_, f_start), (_, o_start))| f_start + 1500 <= *o_start)
 }
 
 /// Fake/templated LRCs use hand-rounded stamps (xx.00/xx.50); real ones have 10ms resolution.
@@ -866,6 +1148,20 @@ mod tests {
         };
         let kept = drop_other_versions("Song", vec![named("Song\u{FF08}AI\u{FF09}"), named("Song")]);
         assert_eq!(kept.len(), 1);
+
+        // Soundtrack origin tag `- From "K - On !!"` strips cleanly for search & matching,
+        // while `- Instrumental` drops unnamed vocal lyrics from the main track.
+        assert_eq!(
+            search_query_parts(r#"Utauyo !! Miracle - From "K - On !!""#, "Ho - Kago Tea Time").0,
+            "Utauyo !! Miracle"
+        );
+        assert!(is_instrumental_title("Utauyo !! Miracle - Instrumental"));
+        assert!(!is_instrumental_title(r#"Utauyo !! Miracle - From "K - On !!""#));
+        let inst_kept = drop_other_versions(
+            "Utauyo !! Miracle - Instrumental",
+            vec![lrc(LyricsSource::Netease, 0)],
+        );
+        assert!(inst_kept.is_empty());
         assert_eq!(kept[0].track_name.as_deref(), Some("Song"));
     }
 
@@ -906,6 +1202,30 @@ mod tests {
         assert_eq!(c("Song (Live at Wembley)", "A"), ("Song (Live at Wembley)".into(), "A".into()));
         assert_eq!(c("Song (feat. B) [Lyrics]", "A").0, "Song (feat. B)");
         assert_eq!(c("Blink - 182", "Band").0, "Blink - 182");
+        assert_eq!(
+            c("Hearts2Hearts 'RUDE!' MV", "SMTOWN"),
+            ("RUDE!".into(), "Hearts2Hearts".into())
+        );
+        assert_eq!(
+            c("IU - Love wins all | Live Clip", "이지금 [IU Official]"),
+            ("Love wins all".into(), "IU".into())
+        );
+        assert_eq!(
+            c("01 - Artist - Song [320kbps].mp3", "Unknown Artist"),
+            ("Song".into(), "Artist".into())
+        );
+        assert_eq!(
+            c("[MV] IVE (아이브) - LOVE DIVE | THE FIRST TAKE | 4K - YouTube", "STARSHIP"),
+            ("LOVE DIVE".into(), "IVE".into())
+        );
+        assert_eq!(
+            c("YOASOBI / アイドル (Official Music Video)", "Ayase / YOASOBI"),
+            ("アイドル".into(), "YOASOBI".into())
+        );
+        assert_eq!(
+            c("[it's Live] NewJeans (뉴진스) - Ditto (Band Live Ver.)", "it's Live"),
+            ("Ditto".into(), "NewJeans".into())
+        );
     }
 
     #[test]
@@ -922,6 +1242,11 @@ mod tests {
         assert!(has_missing_intro(&full, &cut));
         assert!(!has_missing_intro(&cut, &full));
         assert!(!has_missing_intro(&full, &full));
+
+        // Even 1–2 intro lines that start well before Spotify's first line count.
+        let one_line_intro = parse_lrc("[00:03.00]intro hook\n[00:12.00]verse one");
+        let spotify_dots = parse_lrc("[00:00.00]\n[00:12.00]verse one");
+        assert!(has_missing_intro(&one_line_intro, &spotify_dots));
     }
 
     #[test]
@@ -946,5 +1271,46 @@ mod tests {
         assert!(match_track(target, ("月虹ミッドナイト", "Linmu, 9Lana", 167.9)).is_some());
         assert!(match_track(target, ("midnaight moon", "Linmu", 240.0)).is_none());
         assert!(match_track(target, ("Other", "Someone", 168.0)).is_none());
+    }
+
+    #[test]
+    fn aligns_word_synced_lyrics_to_spotify_reference_timing() {
+        let mut online = parse_word_lyrics(
+            "[10000,3000](10000,1000,0)Hello (11000,2000,0)world\n\
+             [15000,3000](15000,1500,0)Second (16500,1500,0)line\n\
+             [20000,3000](20000,1000,0)Third (21000,2000,0)line",
+            &[],
+        );
+        // Spotify's master starts 1200ms later than the online provider.
+        let spotify = parse_lrc(
+            "[00:11.20]Hello world\n\
+             [00:16.20]Second line\n\
+             [00:21.20]Third line",
+        );
+
+        let shift = align_lyrics_to_reference(&mut online, &spotify);
+        assert_eq!(shift, 1200);
+        assert_eq!(online[0].start_ms, 11_200);
+        assert_eq!(online[0].words[0].start_ms, 11_200);
+        assert_eq!(online[0].words[0].end_ms, 12_200);
+        assert_eq!(online[0].words[1].start_ms, 12_200);
+        assert_eq!(online[2].start_ms, 21_200);
+    }
+
+    #[test]
+    fn does_not_align_when_songs_do_not_match() {
+        let mut online = parse_lrc(
+            "[00:10.00]Completely different\n\
+             [00:15.00]Lyrics here\n\
+             [00:20.00]Nothing matches",
+        );
+        let spotify = parse_lrc(
+            "[00:12.00]Hello world\n\
+             [00:17.00]Second line\n\
+             [00:22.00]Third line",
+        );
+
+        assert_eq!(align_lyrics_to_reference(&mut online, &spotify), 0);
+        assert_eq!(online[0].start_ms, 10_000);
     }
 }

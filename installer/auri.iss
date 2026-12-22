@@ -3,7 +3,9 @@
 ; Then compile with Inno Setup Compiler (ISCC.exe): iscc installer\auri.iss
 
 #define MyAppName "Auri"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
+#define MyAppPublisher "Chutannn"
+#define MyAppURL "https://github.com/Chutannn/Auri_desktop"
 #define MyAppExeName "auri.exe"
 #define MyAppDescription "Live lyrics and real-time subtitles, docked to your desktop."
 
@@ -11,6 +13,16 @@
 AppId={{8F6C2C4D-9B1A-4E2B-8C77-4D6A1F2E9B10}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoDescription={#MyAppName} Setup — {#MyAppDescription}
+UninstallDisplayIcon={app}\{#MyAppExeName}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes

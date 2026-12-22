@@ -14,7 +14,7 @@ use windows::Media::Control::{
 use windows::Storage::Streams::{DataReader, IInputStream};
 
 /// A track without art is checked again this often (players may send the thumbnail late).
-const MISSING_ART_RETRY: Duration = Duration::from_secs(3);
+const MISSING_ART_RETRY: Duration = Duration::from_millis(500);
 
 pub struct WindowsSmtcAdapter {
     // ponytail: single-entry cache keyed by "artist::title", with when it was last read
@@ -332,36 +332,8 @@ fn build_blurred_bg_bgra(img: &image::DynamicImage) -> (u32, u32, Vec<u8>) {
     (W as u32, H as u32, bgra)
 }
 
-fn read_and_decode_album_art(
-    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
-) -> Option<Arc<AlbumArt>> {
-    let thumb_ref = props.Thumbnail().ok()?;
-    let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
-    let _ = stream.Seek(0);
-    let size_u64 = stream.Size().ok()?;
-    if size_u64 == 0 || size_u64 > 4 * 1024 * 1024 {
-        return None;
-    }
-    let size = size_u64 as usize;
-
-    let input_stream: IInputStream = stream.cast().ok()?;
-    let reader = DataReader::CreateDataReader(&input_stream).ok()?;
-    let mut bytes = Vec::with_capacity(size);
-    while bytes.len() < size {
-        let want = (size - bytes.len()).min(65536) as u32;
-        let loaded = reader.LoadAsync(want).ok()?.get().ok()? as usize;
-        if loaded == 0 {
-            break;
-        }
-        let start = bytes.len();
-        bytes.resize(start + loaded, 0);
-        reader.ReadBytes(&mut bytes[start..]).ok()?;
-    }
-    if bytes.is_empty() {
-        return None;
-    }
-
-    let img = image::load_from_memory(&bytes).ok()?;
+pub fn decode_album_art_bytes(bytes: &[u8]) -> Option<Arc<AlbumArt>> {
+    let img = image::load_from_memory(bytes).ok()?;
     let (bg_blur_w, bg_blur_h, bg_blur_bgra) = build_blurred_bg_bgra(&img);
     let resized = img.resize_to_fill(96, 96, FilterType::Triangle).to_rgba8();
     let rgba = resized.as_raw();
@@ -391,6 +363,46 @@ fn read_and_decode_album_art(
         bg_blur_h,
         bg_blur_bgra,
     }))
+}
+
+fn read_and_decode_album_art(
+    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Arc<AlbumArt>> {
+    let thumb_ref = props.Thumbnail().ok()?;
+    let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+    let _ = stream.Seek(0);
+    const MAX_ART_BYTES: usize = 12 * 1024 * 1024;
+    let size_u64 = stream.Size().unwrap_or(0);
+    if size_u64 as usize > MAX_ART_BYTES {
+        return None;
+    }
+    let expected = if size_u64 > 0 {
+        size_u64 as usize
+    } else {
+        MAX_ART_BYTES
+    };
+
+    let input_stream: IInputStream = stream
+        .GetInputStreamAt(0)
+        .or_else(|_| stream.cast())
+        .ok()?;
+    let reader = DataReader::CreateDataReader(&input_stream).ok()?;
+    let mut bytes = Vec::with_capacity(expected.min(256 * 1024));
+    while bytes.len() < expected {
+        let want = (expected - bytes.len()).min(65536) as u32;
+        let loaded = reader.LoadAsync(want).ok()?.get().ok()? as usize;
+        if loaded == 0 {
+            break;
+        }
+        let start = bytes.len();
+        bytes.resize(start + loaded, 0);
+        reader.ReadBytes(&mut bytes[start..]).ok()?;
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+
+    decode_album_art_bytes(&bytes)
 }
 
 impl WindowsSmtcAdapter {

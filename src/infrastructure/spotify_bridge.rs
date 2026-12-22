@@ -23,20 +23,23 @@ struct Received {
 }
 
 type Latest = Arc<Mutex<Received>>;
+type WakeCb = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
 pub struct SpotifyBridge {
     latest: Latest,
+    wake: WakeCb,
 }
 
 impl SpotifyBridge {
     /// A taken port leaves the bridge silent, so the online providers are used.
     pub fn start() -> Self {
         let latest = Latest::default();
+        let wake: WakeCb = Arc::new(Mutex::new(None));
         match TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) {
-            Ok(listener) => listen(listener, Arc::clone(&latest)),
+            Ok(listener) => listen(listener, Arc::clone(&latest), Arc::clone(&wake)),
             Err(err) => eprintln!("Spotify bridge disabled: {err}"),
         }
-        Self { latest }
+        Self { latest, wake }
     }
 }
 
@@ -50,9 +53,23 @@ impl LyricsBridgePort for SpotifyBridge {
         let (clock, at) = guard.clock.as_ref()?;
         Some((clock.clone(), at.elapsed().as_millis() as i64))
     }
+
+    fn set_wake_callback(&self, cb: Box<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.wake.lock() {
+            *guard = Some(cb);
+        }
+    }
 }
 
-fn listen(listener: TcpListener, latest: Latest) {
+fn notify_wake(wake: &WakeCb) {
+    if let Ok(guard) = wake.lock() {
+        if let Some(cb) = guard.as_ref() {
+            cb();
+        }
+    }
+}
+
+fn listen(listener: TcpListener, latest: Latest, wake: WakeCb) {
     std::thread::spawn(move || {
         // The extension re-posts the same song; keeping the same Arc avoids rebuilding it.
         let mut last_body = Vec::new();
@@ -65,6 +82,7 @@ fn listen(listener: TcpListener, latest: Latest) {
                     if let Ok(mut guard) = latest.lock() {
                         guard.clock = Some((clock, Instant::now()));
                     }
+                    notify_wake(&wake);
                 }
                 continue;
             }
@@ -76,6 +94,7 @@ fn listen(listener: TcpListener, latest: Latest) {
                     guard.track = Some(Arc::new(track));
                     last_body = body;
                 }
+                notify_wake(&wake);
             }
         }
     });
@@ -200,8 +219,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let bridge = SpotifyBridge {
             latest: Latest::default(),
+            wake: Arc::new(Mutex::new(None)),
         };
-        listen(listener, Arc::clone(&bridge.latest));
+        listen(listener, Arc::clone(&bridge.latest), Arc::clone(&bridge.wake));
         let body = r#"{"title":"T","artist":"A","duration":200.5,"syncedLyrics":"[00:01.00]Hi"}"#;
 
         // A refused post may be reset before its reply is read, so only the effect is checked.

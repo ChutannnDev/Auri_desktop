@@ -119,9 +119,10 @@ struct UiController {
     renderer: IslandRenderer,
     shared: Arc<Mutex<SharedBackendState>>,
     settings_shared: Arc<Mutex<SettingsSharedState>>,
-    control_tx: mpsc::Sender<MediaAction>,
+    control_tx: mpsc::Sender<Option<MediaAction>>,
     save_settings: Box<dyn Fn(&AppSettings)>,
     _apply_startup: Box<dyn Fn(StartupMode)>,
+    live_clock: Box<dyn Fn(&MediaState) -> Option<(i64, bool)>>,
     is_hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<UiAction>,
@@ -206,7 +207,7 @@ fn repaint_now(hwnd: HWND) {
             return;
         };
 
-        let (media, lyrics, loading_lyrics, display_ms, is_playing, backend_dirty) = {
+        let (media, lyrics, loading_lyrics, mut display_ms, mut is_playing, backend_dirty) = {
             let mut guard = ui.shared.lock().unwrap();
             let is_playing = guard.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
             let display_ms = if is_playing {
@@ -225,6 +226,15 @@ fn repaint_now(hwnd: HWND) {
                 bd,
             )
         };
+        // Zero-latency realtime Spotify clock: read directly from the bridge on every frame.
+        if ui.seek_preview_ms.is_none() {
+            if let Some(m) = media.as_deref() {
+                if let Some((live_ms, live_playing)) = (ui.live_clock)(m) {
+                    display_ms = live_ms;
+                    is_playing = live_playing;
+                }
+            }
+        }
 
         let (settings, source_changed) = {
             let mut sg = ui.settings_shared.lock().unwrap();
@@ -235,7 +245,7 @@ fn repaint_now(hwnd: HWND) {
             } else if media.is_none() && !sg.current_track_key.is_empty() {
                 sg.current_track_key.clear();
             }
-            let sources_changed = backend_dirty && {
+            let sources_changed = {
                 let guard = ui.shared.lock().unwrap();
                 if sg.lyrics_sources != guard.lyrics_sources {
                     sg.lyrics_sources = guard.lyrics_sources.clone();
@@ -309,10 +319,10 @@ fn repaint_now(hwnd: HWND) {
             ui.dirty = true;
         }
 
-        let is_sliding = ui.lyric_slide_px.abs() > 0.25;
+        let is_sliding = ui.lyric_slide_px.abs() > 0.08;
         if is_sliding {
-            ui.lyric_slide_px *= (-dt * 9.5).exp();
-            if ui.lyric_slide_px.abs() <= 0.25 {
+            ui.lyric_slide_px *= (-dt * 6.2).exp();
+            if ui.lyric_slide_px.abs() <= 0.08 {
                 ui.lyric_slide_px = 0.0;
             }
         }
@@ -369,6 +379,7 @@ fn repaint_now(hwnd: HWND) {
         } else {
             match settings.pill_style {
                 PillStyle::Lyrics => 460.0,
+                PillStyle::Karaoke => 560.0,
                 PillStyle::MinimalArt => 260.0,
             }
         };
@@ -384,10 +395,17 @@ fn repaint_now(hwnd: HWND) {
                         (false, false) => 44.0,
                     }
                 }
+                PillStyle::Karaoke => {
+                    if has_stacked_romaji {
+                        74.0
+                    } else {
+                        62.0
+                    }
+                }
                 PillStyle::MinimalArt => 40.0,
             }
         };
-        let closed_r = closed_h * 0.5;
+        let closed_r = (closed_h * 0.5_f32).min(31.0);
 
         // Docked expanded: 580x192 body + 16px ears = 612x195.
         // Floating expanded: 580x192 rounded card + 1.5px pad on each side = 583x195.
@@ -769,13 +787,13 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(hit) = ui.hits.iter().find(|h| h.contains(x, y)) {
                         match hit.action {
                             UiAction::Prev => {
-                                let _ = ui.control_tx.send(MediaAction::Prev);
+                                let _ = ui.control_tx.send(Some(MediaAction::Prev));
                             }
                             UiAction::TogglePlay => {
-                                let _ = ui.control_tx.send(MediaAction::Toggle);
+                                let _ = ui.control_tx.send(Some(MediaAction::Toggle));
                             }
                             UiAction::Next => {
-                                let _ = ui.control_tx.send(MediaAction::Next);
+                                let _ = ui.control_tx.send(Some(MediaAction::Next));
                             }
                             UiAction::SeekBar => {
                                 let dur_ms = ui
@@ -883,7 +901,7 @@ unsafe extern "system" fn wnd_proc(
                             guard.anchor_instant = Instant::now();
                             guard.dirty = true;
                         }
-                        let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                        let _ = ui.control_tx.send(Some(MediaAction::Seek(ms)));
                     }
                     ui.dirty = true;
                     return (true, true);
@@ -930,7 +948,7 @@ unsafe extern "system" fn wnd_proc(
                                 guard.anchor_instant = Instant::now();
                                 guard.dirty = true;
                             }
-                            let _ = ui.control_tx.send(MediaAction::Seek(ms));
+                            let _ = ui.control_tx.send(Some(MediaAction::Seek(ms)));
                         }
                         ui.dirty = true;
                         need_repaint = true;
@@ -993,7 +1011,7 @@ where
     }));
 
     let (lyrics_tx, lyrics_rx) = mpsc::channel::<LyricsRequest>();
-    let (control_tx, control_rx) = mpsc::channel::<MediaAction>();
+    let (control_tx, control_rx) = mpsc::channel::<Option<MediaAction>>();
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1032,7 +1050,23 @@ where
 
         let _ = RegisterHotKey(hwnd, HOTKEY_CLICK_THROUGH, MOD_CONTROL | MOD_ALT, 'L' as u32);
 
-        // Worker 1: SMTC Poller (400ms) + media transport executor
+        // Wake both Worker 1 (to pull new bridge lyrics immediately) and the UI thread
+        // (to read the live bridge clock immediately) whenever Spotify posts an update.
+        {
+            let hwnd_raw = hwnd.0 as isize;
+            let wake_worker_tx = control_tx.clone();
+            services.set_bridge_wake(Box::new(move || {
+                let _ = wake_worker_tx.send(None);
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut std::ffi::c_void),
+                    WM_APP_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }));
+        }
+
+        // Worker 1: SMTC Poller + media transport executor
         {
             let svc = Arc::clone(&services);
             let st = Arc::clone(&shared);
@@ -1042,8 +1076,10 @@ where
                 let mut last_choice = None;
                 loop {
                     let source = st.lock().unwrap().media_source;
-                    while let Ok(action) = control_rx.try_recv() {
-                        let _ = svc.control_media(action, source);
+                    while let Ok(ev) = control_rx.try_recv() {
+                        if let Some(action) = ev {
+                            let _ = svc.control_media(action, source);
+                        }
                     }
 
                     if let Ok(media_opt) = svc.poll_media(source) {
@@ -1053,9 +1089,15 @@ where
                         let choice = media_opt.as_ref().and_then(|m| {
                             st.lock().unwrap().lyrics_choices.get(&m.track_key()).copied()
                         });
+                        let bridge_clock_active = media_opt
+                            .as_ref()
+                            .is_some_and(|m| svc.has_fresh_bridge_clock(m));
                         let bridge = media_opt
                             .as_ref()
                             .and_then(|m| svc.bridge_lyrics(m, choice));
+                        let synced_online = media_opt
+                            .as_ref()
+                            .and_then(|m| svc.sync_cached_with_bridge(m, choice));
                         let sources = media_opt
                             .as_ref()
                             .map(|m| svc.lyrics_sources(m))
@@ -1065,6 +1107,12 @@ where
                             let mut guard = st.lock().unwrap();
                             if guard.lyrics_sources != sources {
                                 guard.lyrics_sources = sources;
+                                guard.dirty = true;
+                                wake = true;
+                            }
+                            if let Some(aligned) = synced_online {
+                                guard.lyrics = aligned;
+                                guard.dirty = true;
                                 wake = true;
                             }
                             if guard.bridge_lyrics.as_ref().map(Arc::as_ptr)
@@ -1088,9 +1136,17 @@ where
                                     last_track_key.clear();
                                     guard.dirty = true;
                                 }
-                                Some(m) => {
+                                Some(mut m) => {
+                                    let key = m.track_key();
+                                    // Never drop already-loaded album art on a transient None poll for the same track.
+                                    if m.album_art.is_none() && guard.track_key == key {
+                                        if let Some(prev_art) =
+                                            guard.media.as_ref().and_then(|pm| pm.album_art.as_ref())
+                                        {
+                                            m.album_art = Some(Arc::clone(prev_art));
+                                        }
+                                    }
                                     let m_arc = Arc::new(m);
-                                    let key = m_arc.track_key();
                                     let was_none = guard.media.is_none();
                                     let estimated = if guard
                                         .media
@@ -1110,14 +1166,18 @@ where
                                         .map(|pm| pm.is_playing != m_arc.is_playing)
                                         .unwrap_or(true);
 
-                                    if guard.track_key != key || playing_changed || drift > 700 {
+                                    let snap_ms = if bridge_clock_active { 150 } else { 700 };
+                                    let deadband_ms = if bridge_clock_active { 15 } else { 60 };
+                                    let gain_div = if bridge_clock_active { 2 } else { 4 };
+
+                                    if guard.track_key != key || playing_changed || drift > snap_ms {
                                         guard.anchor_ms = m_arc.position_ms;
                                         guard.anchor_instant = now;
                                         guard.dirty = true;
-                                    } else if drift > 60 && m_arc.is_playing {
-                                        // Smoothly converge small SMTC clock drift without jumping
+                                    } else if drift > deadband_ms && m_arc.is_playing {
+                                        // Converge clock drift smoothly without jumping
                                         let delta = m_arc.position_ms - estimated;
-                                        guard.anchor_ms = estimated + delta / 4;
+                                        guard.anchor_ms = estimated + delta / gain_div;
                                         guard.anchor_instant = now;
                                     }
 
@@ -1143,6 +1203,42 @@ where
                                             choice,
                                             song_start: true,
                                         });
+                                        // If SMTC had no cover art on track start, fetch asynchronously
+                                        // (Spotify CDN / iTunes Search) without stalling media polling.
+                                        if m_arc.album_art.is_none() {
+                                            let svc_art = Arc::clone(&svc);
+                                            let st_art = Arc::clone(&st);
+                                            let m_art = Arc::clone(&m_arc);
+                                            let key_art = last_track_key.clone();
+                                            std::thread::spawn(move || {
+                                                if let Some(art) =
+                                                    svc_art.fetch_fallback_album_art(&m_art)
+                                                {
+                                                    let mut updated = false;
+                                                    {
+                                                        let mut g = st_art.lock().unwrap();
+                                                        if g.track_key == key_art {
+                                                            if let Some(cur) = g.media.as_mut() {
+                                                                if cur.album_art.is_none() {
+                                                                    Arc::make_mut(cur).album_art =
+                                                                        Some(art);
+                                                                    g.dirty = true;
+                                                                    updated = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if updated {
+                                                        let _ = PostMessageW(
+                                                            HWND(hwnd_raw as *mut std::ffi::c_void),
+                                                            WM_APP_WAKE,
+                                                            WPARAM(0),
+                                                            LPARAM(0),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
                                     } else if last_choice != choice {
                                         // Already fetched: swap without a loading state.
                                         last_choice = choice;
@@ -1179,38 +1275,60 @@ where
                         }
                     }
 
-                    let poll_ms = if st.lock().unwrap().media.is_none() {
-                        1200
-                    } else {
-                        400
+                    let poll_ms = {
+                        let g = st.lock().unwrap();
+                        if g.media.is_none() {
+                            1200
+                        } else if g
+                            .media
+                            .as_deref()
+                            .is_some_and(|m| m.is_playing && svc.has_fresh_bridge_clock(m))
+                        {
+                            150
+                        } else {
+                            400
+                        }
                     };
                     if let Ok(first) = control_rx.recv_timeout(Duration::from_millis(poll_ms)) {
                         let source = st.lock().unwrap().media_source;
-                        let _ = svc.control_media(first, source);
-                        while let Ok(action) = control_rx.try_recv() {
+                        if let Some(action) = first {
                             let _ = svc.control_media(action, source);
+                        }
+                        while let Ok(ev) = control_rx.try_recv() {
+                            if let Some(action) = ev {
+                                let _ = svc.control_media(action, source);
+                            }
                         }
                     }
                 }
             });
         }
 
-        // Worker 2: Background lyrics fetcher & romanizer (warms kakasi dictionary at startup)
+        // Warmup romanizer & AMLL index on a separate thread so Worker 2 serves song #1 immediately.
+        {
+            let svc = Arc::clone(&services);
+            std::thread::spawn(move || {
+                svc.warmup_romanizer();
+            });
+        }
+
+        // Worker 2: Background lyrics fetcher & romanizer
         {
             let svc = Arc::clone(&services);
             let st = Arc::clone(&shared);
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
-                svc.warmup_romanizer();
                 while let Ok(first) = lyrics_rx.recv() {
                     let req = newest_request(first, &lyrics_rx);
                     let req_key = req.media.track_key();
                     let outcome = svc.load_track_lyrics(&req.media, req.choice, req.song_start);
+                    let sources = svc.lyrics_sources(&req.media);
                     let mut updated = false;
                     {
                         let mut guard = st.lock().unwrap();
                         if guard.lyrics_request == req.id && guard.track_key == req_key {
                             guard.loading_lyrics = false;
+                            guard.lyrics_sources = sources;
                             guard.dirty = true;
                             updated = true;
                             match outcome {
@@ -1239,6 +1357,7 @@ where
 
         let svc_save = Arc::clone(&services);
         let svc_startup = Arc::clone(&services);
+        let svc_clock = Arc::clone(&services);
         let svc_factory = Arc::clone(&services);
 
         SETTINGS_CALLBACKS_FACTORY.with(|f| {
@@ -1268,6 +1387,7 @@ where
                 _apply_startup: Box::new(move |en| {
                     let _ = svc_startup.apply_startup(en);
                 }),
+                live_clock: Box::new(move |m| svc_clock.live_spotify_clock(m)),
                 is_hovered: false,
                 tracking_mouse: false,
                 hovered_action: None,

@@ -11,4 +11,3 @@ pub mod single_instance;
 pub mod smtc_adapter;
 pub mod spotify_bridge;
 pub mod startup_registry;
-pub mod update_check;

@@ -8,15 +8,15 @@
 
 An ultra-lightweight, native Windows Dynamic Island overlay for realtime Spotify & media karaoke lyrics with offline Japanese, Korean, and Chinese romanization.
 
-Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebView2, no Node.js, and no async runtime. Ships as a single ~5.3 MB standalone executable.
+Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebView2, no Node.js, and no async runtime. Ships as a compact ~3.9 MB standalone executable (~3.5 MB installer).
 
 ---
 
 ## Features
 
-- **Live Karaoke Lyrics**: Word-by-word and syllable-synced karaoke highlight with customizable effects (**Glow**, **Sweep**, **Fade**), interlude dots, backing vocals, and global + per-song timing offsets.
-- **Offline Romanization**: Automatic offline Romaji (Japanese), Romanized Korean, and Pinyin (Chinese) — switchable between **Original (`文`)**, **Romaji only (`A`)**, and **Both (`文A`)**.
-- **Living Album-Art UI**: Smoothly morphing island with **Animated** rotating album-cover background, **Ambient**, or **Solid** styles, **Top / Bottom / Floating** (draggable) positioning, selectable **Player layouts**, **Closed pill** modes, and interactive progress-bar seeking.
+- **Live Karaoke Lyrics**: Word-by-word and syllable-synced karaoke highlight with customizable effects (**Glow**, **Bounce**, **Sweep**, **Highlight**, **Line Focus**, **Line Fade**), interlude dots, backing vocals, and global + per-song timing offsets.
+- **Accurate Romanization**: Morphological Japanese Romaji (**Lindera MeCab + on-demand IPADIC**), Korean Revised Romanization with phonological assimilation, and Chinese Pinyin with polyphone disambiguation — switchable between **Original (`文`)**, **Romaji only (`A`)**, and **Both (`文A`)**.
+- **Living Album-Art UI**: Smoothly morphing island with **Animated** aurora & album-cover background, **Ambient**, or **Solid** styles, **Top / Bottom / Floating** (draggable) positioning, selectable **Player layouts**, **Closed pill** modes (**Lyrics**, **Karaoke**, **Minimal**), and interactive progress-bar seeking.
 - **Zero-Focus Overlay**: Stays always-on-top without stealing keyboard focus (`WS_EX_NOACTIVATE`), with manual click-through lock (`Ctrl+Alt+L`), system tray menu, multi-monitor & per-monitor DPI support, and flexible **Startup** modes (**Off**, **On Windows**, or **When media plays**).
 - **Multi-Source Lyrics**: Prioritizes Spotify's own synced lyrics via the optional **Spicetify** bridge, and queries **AMLL TTML DB**, **Kugou**, **NetEase**, **QQ Music**, **LRCLIB**, and **Musixmatch** in parallel with automatic accuracy/timing ranking and per-song source selection.
 
@@ -28,9 +28,11 @@ Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebV
 
 ### Option 1: Installer (Recommended)
 
-1. Download `AuriSetup-1.1.0.exe` from Releases (or `dist\AuriSetup-1.1.0.exe`).
+1. Download `AuriSetup-1.2.0.exe` from Releases (or `dist\AuriSetup-1.2.0.exe`).
 2. Run the installer — if **Spicetify** is installed, it offers to automatically copy `spicetify\auri.js` and run `spicetify apply`.
 3. Launch **Auri** and play a song in **Spotify** (or enable **Any media player** in **Settings → Source**).
+
+> **Windows SmartScreen Note:** Because Auri is an independent open-source app without a paid commercial code-signing certificate, Windows Defender SmartScreen may display *"Windows protected your PC / Unknown publisher"* when running the installer for the first time. Click **More info → Run anyway** to proceed, or build directly from source below.
 
 ### Option 2: Standalone Executable (Without Spicetify)
 
@@ -64,7 +66,7 @@ If you install the standalone `.exe` and want Spotify's own synced lyrics and ex
 **Requirements:** Windows 10/11, [Rust](https://rustup.rs/) (MSVC toolchain), and Visual Studio Build Tools (C++ workload).
 
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/Chutannn/Auri_desktop.git
 cd Auri_desktop
 cargo build --release
 ```

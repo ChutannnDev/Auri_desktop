@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub const OFFSET_MIN_MS: i64 = -3000;
 pub const OFFSET_MAX_MS: i64 = 3000;
-pub const OFFSET_STEP_MS: i64 = 200;
+pub const OFFSET_STEP_MS: i64 = 50;
 
 pub const SONG_OFFSET_MIN_MS: i64 = -5000;
 pub const SONG_OFFSET_MAX_MS: i64 = 5000;
@@ -162,14 +162,6 @@ pub enum BgEffect {
 }
 
 impl BgEffect {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Animated => Self::Ambient,
-            Self::Ambient => Self::Solid,
-            Self::Solid => Self::Animated,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Animated => "Animated",
@@ -183,24 +175,22 @@ impl BgEffect {
 pub enum KaraokeEffect {
     #[default]
     Glow,
+    Bounce,
     Sweep,
+    Highlight,
+    LineFocus,
     Fade,
 }
 
 impl KaraokeEffect {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Glow => Self::Sweep,
-            Self::Sweep => Self::Fade,
-            Self::Fade => Self::Glow,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Glow => "Glow",
+            Self::Bounce => "Bounce",
             Self::Sweep => "Sweep",
-            Self::Fade => "Fade",
+            Self::Highlight => "Highlight",
+            Self::LineFocus => "Line Focus",
+            Self::Fade => "Line Fade",
         }
     }
 }
@@ -214,14 +204,6 @@ pub enum PlayerLayout {
 }
 
 impl PlayerLayout {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::SideBySide => Self::Classic,
-            Self::Classic => Self::LyricsBar,
-            Self::LyricsBar => Self::SideBySide,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::SideBySide => "Side by side",
@@ -235,20 +217,15 @@ impl PlayerLayout {
 pub enum PillStyle {
     #[default]
     Lyrics,
+    Karaoke,
     MinimalArt,
 }
 
 impl PillStyle {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Lyrics => Self::MinimalArt,
-            Self::MinimalArt => Self::Lyrics,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Lyrics => "Lyrics",
+            Self::Karaoke => "Karaoke",
             Self::MinimalArt => "Minimal",
         }
     }
@@ -302,6 +279,8 @@ impl MediaState {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub enum LyricsSource {
+    /// Pushed by Spotify through the bridge (wins tie-breakers when scores are equal).
+    Spotify,
     Amll,
     Kugou,
     Netease,
@@ -309,8 +288,6 @@ pub enum LyricsSource {
     #[default]
     Lrclib,
     Musixmatch,
-    /// Pushed by Spotify through the bridge.
-    Spotify,
 }
 
 impl LyricsSource {
@@ -343,8 +320,8 @@ pub struct LyricsRecord {
     pub synced_lyrics: Option<String>,
     #[serde(default)]
     pub ttml_lyrics: Option<String>,
-    /// Word-timed NetEase YRC or Kugou KRC text.
-    #[serde(skip)]
+    /// Word-timed NetEase YRC, Kugou KRC, or Spicy Lyrics bridge text.
+    #[serde(default)]
     pub word_lyrics: Option<String>,
     /// Provider romanization for `word_lyrics`: per timed line, per syllable.
     #[serde(skip)]
@@ -558,22 +535,6 @@ impl AppSettings {
         }
     }
 
-    /// Remembers the source after `shown` for this song. Does nothing without an alternative.
-    pub fn choose_next_lyrics_source(
-        &mut self,
-        track_key: &str,
-        shown: Option<LyricsSource>,
-        available: &[LyricsSource],
-    ) {
-        let at = available.iter().position(|s| Some(*s) == shown);
-        let next = at.map_or(0, |i| (i + 1) % available.len().max(1));
-        if let Some(&source) = available.get(next) {
-            if !track_key.is_empty() && Some(source) != shown {
-                self.lyrics_choices.insert(track_key.to_string(), source);
-            }
-        }
-    }
-
     pub fn effective_offset_ms(&self, track_key: &str) -> i64 {
         let per_song = if track_key.is_empty() {
             0
@@ -692,6 +653,8 @@ pub struct BridgeClock {
     pub artist: String,
     pub position_ms: i64,
     pub is_playing: bool,
+    #[serde(default)]
+    pub art_url: Option<String>,
 }
 
 impl BridgeClock {
@@ -711,10 +674,31 @@ pub trait LyricsBridgePort: Send + Sync + 'static {
 
     /// The most recently received position and how many milliseconds ago it arrived.
     fn clock(&self) -> Option<(BridgeClock, i64)>;
+
+    /// Optional callback invoked immediately when new position or lyrics arrive from Spotify.
+    fn set_wake_callback(&self, _cb: Box<dyn Fn() + Send + Sync>) {}
 }
 
 pub trait RomanizerPort: Send + Sync + 'static {
     fn romanize(&self, text: &str, lang: SongLanguage) -> Option<String>;
+
+    /// Romanizes a sequence of `(text, spaced_before)` pieces while preserving
+    /// cross-syllable context (Korean phonological assimilation, Chinese polyphones).
+    /// Returns `None` if no piece changed.
+    fn romanize_pieces(&self, pieces: &[(&str, bool)], lang: SongLanguage) -> Option<Vec<String>> {
+        let mut any_changed = false;
+        let out = pieces
+            .iter()
+            .map(|(p, _)| match self.romanize(p, lang) {
+                Some(r) => {
+                    any_changed = true;
+                    r
+                }
+                None => p.trim().to_string(),
+            })
+            .collect();
+        any_changed.then_some(out)
+    }
 }
 
 pub trait SettingsPort: Send + Sync + 'static {
@@ -807,22 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn cycles_and_saves_the_lyrics_source_per_song() {
-        use LyricsSource::{Kugou, Netease, Spotify};
-        let mut settings = AppSettings::default();
-        let available = [Kugou, Netease, Spotify];
-        settings.choose_next_lyrics_source("A::B", Some(Kugou), &available);
-        assert_eq!(settings.lyrics_choices["A::B"], Netease);
-        settings.choose_next_lyrics_source("A::B", Some(Spotify), &available);
-        assert_eq!(settings.lyrics_choices["A::B"], Kugou);
-        // No alternative: nothing is saved.
-        settings.choose_next_lyrics_source("C::D", Some(Kugou), &[Kugou]);
-        settings.choose_next_lyrics_source("C::D", None, &[]);
-        assert!(!settings.lyrics_choices.contains_key("C::D"));
-
-        let saved = serde_json::to_string(&settings).unwrap();
-        assert_eq!(AppSettings::from_json_str(&saved), settings);
-        // A source this version does not know must not wipe the other settings.
+    fn unknown_lyrics_choice_keeps_other_settings() {
         let unknown = r#"{"opacity_pct":84,"lyrics_choices":{"A::B":"Future"}}"#;
         let loaded = AppSettings::from_json_str(unknown);
         assert_eq!(loaded.opacity_pct, 84);
