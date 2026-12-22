@@ -104,8 +104,31 @@ pub fn make_text_format(
     valign: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
     wrap: bool,
 ) -> windows::core::Result<IDWriteTextFormat> {
+    make_text_format_with_font(dw, "Segoe UI", size, weight, align, valign, wrap)
+}
+
+fn make_lyrics_text_format(
+    dw: &IDWriteFactory,
+    size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    valign: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+    wrap: bool,
+) -> windows::core::Result<IDWriteTextFormat> {
+    make_text_format_with_font(dw, "Candara", size, weight, align, valign, wrap)
+}
+
+fn make_text_format_with_font(
+    dw: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    valign: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+    wrap: bool,
+) -> windows::core::Result<IDWriteTextFormat> {
     unsafe {
-        let font = wide("Candara");
+        let font = wide(family);
         let locale = wide("en-US");
         let fmt = dw.CreateTextFormat(
             PCWSTR(font.as_ptr()),
@@ -274,7 +297,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_pill_lyric = make_text_format(
+            let fmt_pill_lyric = make_lyrics_text_format(
                 &dwrite_factory,
                 13.0 * s,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -282,7 +305,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_pill_romaji = make_text_format(
+            let fmt_pill_romaji = make_lyrics_text_format(
                 &dwrite_factory,
                 10.5 * s,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -290,7 +313,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_pill_next = make_text_format(
+            let fmt_pill_next = make_lyrics_text_format(
                 &dwrite_factory,
                 9.0 * s,
                 DWRITE_FONT_WEIGHT_REGULAR,
@@ -298,7 +321,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_karaoke_pill_lyric = make_text_format(
+            let fmt_karaoke_pill_lyric = make_lyrics_text_format(
                 &dwrite_factory,
                 18.0 * s,
                 DWRITE_FONT_WEIGHT_BOLD,
@@ -306,7 +329,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_karaoke_pill_romaji = make_text_format(
+            let fmt_karaoke_pill_romaji = make_lyrics_text_format(
                 &dwrite_factory,
                 13.5 * s,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -314,7 +337,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_karaoke_pill_next = make_text_format(
+            let fmt_karaoke_pill_next = make_lyrics_text_format(
                 &dwrite_factory,
                 11.0 * s,
                 DWRITE_FONT_WEIGHT_REGULAR,
@@ -322,7 +345,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_card_active = make_text_format(
+            let fmt_card_active = make_lyrics_text_format(
                 &dwrite_factory,
                 font_px as f32 * s,
                 DWRITE_FONT_WEIGHT_BOLD,
@@ -330,7 +353,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 true,
             )?;
-            let fmt_card_dim = make_text_format(
+            let fmt_card_dim = make_lyrics_text_format(
                 &dwrite_factory,
                 (font_px as f32 - 2.0) * s,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -338,7 +361,7 @@ impl IslandRenderer {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 true,
             )?;
-            let fmt_card_romaji = make_text_format(
+            let fmt_card_romaji = make_lyrics_text_format(
                 &dwrite_factory,
                 (font_px as f32 - 4.0).max(10.5) * s,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -498,7 +521,7 @@ impl IslandRenderer {
         let karaoke_pill_lyric_px = (font_px as f32 * 1.0).clamp(9.0, 32.0);
         let karaoke_pill_romaji_px = (font_px as f32 * 0.74).clamp(7.5, 24.0);
         let karaoke_pill_next_px = (font_px as f32 * 0.62).clamp(7.0, 18.0);
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             pill_lyric_px * scale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -508,7 +531,7 @@ impl IslandRenderer {
         ) {
             self.fmt_pill_lyric = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             pill_romaji_px * scale,
             DWRITE_FONT_WEIGHT_MEDIUM,
@@ -518,7 +541,7 @@ impl IslandRenderer {
         ) {
             self.fmt_pill_romaji = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             pill_next_px * scale,
             DWRITE_FONT_WEIGHT_REGULAR,
@@ -528,7 +551,7 @@ impl IslandRenderer {
         ) {
             self.fmt_pill_next = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             karaoke_pill_lyric_px * scale,
             DWRITE_FONT_WEIGHT_BOLD,
@@ -538,7 +561,7 @@ impl IslandRenderer {
         ) {
             self.fmt_karaoke_pill_lyric = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             karaoke_pill_romaji_px * scale,
             DWRITE_FONT_WEIGHT_MEDIUM,
@@ -548,7 +571,7 @@ impl IslandRenderer {
         ) {
             self.fmt_karaoke_pill_romaji = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             karaoke_pill_next_px * scale,
             DWRITE_FONT_WEIGHT_REGULAR,
@@ -558,7 +581,7 @@ impl IslandRenderer {
         ) {
             self.fmt_karaoke_pill_next = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             font_px as f32 * scale,
             DWRITE_FONT_WEIGHT_BOLD,
@@ -568,7 +591,7 @@ impl IslandRenderer {
         ) {
             self.fmt_card_active = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             (font_px as f32 - 2.0).max(6.0) * scale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -578,7 +601,7 @@ impl IslandRenderer {
         ) {
             self.fmt_card_dim = f;
         }
-        if let Ok(f) = make_text_format(
+        if let Ok(f) = make_lyrics_text_format(
             &self.dwrite_factory,
             (font_px as f32 - 4.0).clamp(6.0, (font_px as f32 * 0.85).max(6.0)) * scale,
             DWRITE_FONT_WEIGHT_MEDIUM,
