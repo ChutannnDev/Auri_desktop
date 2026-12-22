@@ -1106,12 +1106,112 @@ fn should_attach_to_prev(
     false
 }
 
-pub fn romanize_japanese(text: &str) -> String {
-    let Some(segmenter) = ja_segmenter() else {
-        return katakana_to_hepburn(&hiragana_to_katakana(text));
-    };
-    let Ok(mut tokens) = segmenter.segment(Cow::Borrowed(text)) else {
+/// Rare/literary kanji common in J-Pop/J-Rock/Anime lyrics that IPADIC marks as UNK.
+/// Expanded to kana before morphological analysis so verb stems conjugate naturally
+/// (e.g. `踠いているんだろう？` -> `もがいているんだろう？` -> `mogaite iru ndarou?`).
+const JA_RARE_KANJI: &[(&str, &str)] = &[
+    ("藻掻", "もが"),
+    ("踠", "もが"),
+    ("彷徨", "さまよ"),
+    ("躊躇", "ためら"),
+    ("揺蕩", "たゆた"),
+    ("佇", "たたず"),
+    ("蹲", "うずくま"),
+    ("跪", "ひざまず"),
+    ("躓", "つまず"),
+    ("囁", "ささや"),
+    ("呟", "つぶや"),
+    ("儚", "はかな"),
+    ("眩", "まぶ"),
+    ("煌", "きら"),
+    ("滲", "にじ"),
+    ("軋", "きし"),
+    ("縋", "すが"),
+    ("掠", "かす"),
+    ("翳", "かざ"),
+    ("紡", "つむ"),
+    ("繋", "つな"),
+    ("抗", "あらが"),
+    ("疼", "うず"),
+    ("咽", "むせ"),
+    ("喘", "あえ"),
+    ("悶", "もだ"),
+    ("喚", "わめ"),
+    ("唸", "うな"),
+    ("呻", "うめ"),
+    ("嗤", "わら"),
+    ("嘲", "あざけ"),
+    ("蔑", "さげす"),
+    ("貶", "おとし"),
+    ("咎", "とが"),
+    ("赦", "ゆる"),
+    ("贖", "あがな"),
+    ("怯", "おび"),
+    ("慄", "おのの"),
+    ("蠢", "うごめ"),
+    ("貪", "むさぼ"),
+    ("蝕", "むしば"),
+    ("抉", "えぐ"),
+    ("穿", "うが"),
+    ("纏", "まと"),
+    ("翻", "ひるがえ"),
+    ("靡", "なび"),
+    ("綻", "ほころ"),
+    ("辿", "たど"),
+    ("燻", "くすぶ"),
+    ("蕩", "とろ"),
+    ("掴", "つか"),
+    ("掬", "すく"),
+    ("拭", "ぬぐ"),
+    ("晒", "さら"),
+    ("曝", "さら"),
+    ("覗", "のぞ"),
+    ("睨", "にら"),
+    ("穢", "けが"),
+    ("脆", "もろ"),
+    ("歪", "ゆが"),
+    ("朧", "おぼろ"),
+    ("睫毛", "まつげ"),
+    ("瞼", "まぶた"),
+    ("掌", "てのひら"),
+    ("踵", "かかと"),
+    ("棘", "とげ"),
+    ("枷", "かせ"),
+    ("雫", "しずく"),
+    ("飛沫", "しぶき"),
+    ("陽炎", "かげろう"),
+    ("蜃気楼", "しんきろう"),
+    ("黄昏", "たそがれ"),
+    ("嗚呼", "ああ"),
+    ("此処", "ここ"),
+    ("其処", "そこ"),
+    ("彼処", "あそこ"),
+    ("何処", "どこ"),
+    ("貴方", "あなた"),
+    ("貴女", "あなた"),
+    ("何故", "なぜ"),
+];
+
+fn normalize_rare_ja_kanji(text: &str) -> String {
+    if !text.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF)) {
         return text.to_string();
+    }
+    let mut out = text.to_string();
+    for &(kanji, kana) in JA_RARE_KANJI {
+        if out.contains(kanji) {
+            out = out.replace(kanji, kana);
+        }
+    }
+    out
+}
+
+pub fn romanize_japanese(text: &str) -> String {
+    let normalized = normalize_rare_ja_kanji(text);
+    let Some(segmenter) = ja_segmenter() else {
+        return katakana_to_hepburn(&hiragana_to_katakana(&normalized));
+    };
+    let Ok(mut tokens) = segmenter.segment(Cow::Borrowed(&normalized)) else {
+        return katakana_to_hepburn(&hiragana_to_katakana(&normalized));
     };
 
     // Group tokens into natural Japanese karaoke words (in Katakana) before Hepburn conversion
@@ -1279,6 +1379,12 @@ mod tests {
             romanize_japanese("白か黒かもわからない世界だ"),
             "shiro ka kuro ka mo wakaranai sekai da"
         );
+        // Rare literary kanji not in IPADIC (e.g. 踠く, 儚い, 彷徨う)
+        assert_eq!(
+            romanize_japanese("踠いているんだろう？"),
+            "mogaite iru ndarou？"
+        );
+        assert_eq!(romanize_japanese("儚い夢"), "hakanai yume");
         // Multi-kanji compound containing 君 should NOT be broken into kimi
         let compound = romanize_japanese("君臨");
         assert!(compound.contains("kun"), "expected kunrin, got {compound}");
