@@ -28,7 +28,7 @@ Built in **pure Rust + Win32 + Direct2D + DirectWrite** — no Electron, no WebV
 
 ### Option 1: Installer (Recommended)
 
-1. Download `AuriSetup-1.1.0.exe` from Releases (or `dist\AuriSetup-1.1.0.exe`).
+1. Download `AuriSetup-1.2.0.exe` from Releases (or `dist\AuriSetup-1.2.0.exe`).
 2. Run the installer — if **Spicetify** is installed, it offers to automatically copy `spicetify\auri.js` and run `spicetify apply`.
 3. Launch **Auri** and play a song in **Spotify** (or enable **Any media player** in **Settings → Source**).
 
