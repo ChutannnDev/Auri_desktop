@@ -1657,18 +1657,6 @@ impl SettingsWinController {
         let cy = top + 17.0 * s;
         let r = icon_d * 0.5;
         unsafe {
-            self.dc_rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: r,
-                    radiusY: r,
-                },
-                self.set_brush(if hov {
-                    rgba(1.0, 1.0, 1.0, 0.22)
-                } else {
-                    rgba(1.0, 1.0, 1.0, 0.08)
-                }),
-            );
             self.dc_rt.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
@@ -1676,9 +1664,9 @@ impl SettingsWinController {
                     radiusY: r,
                 },
                 self.set_brush(if hov {
-                    rgba(1.0, 1.0, 1.0, 0.72)
+                    rgba(1.0, 1.0, 1.0, 0.45)
                 } else {
-                    rgba(1.0, 1.0, 1.0, 0.28)
+                    rgba(1.0, 1.0, 1.0, 0.26)
                 }),
                 1.0 * s,
                 None,
@@ -1694,9 +1682,9 @@ impl SettingsWinController {
                 bottom: cy + r,
             },
             if hov {
-                rgba(1.0, 1.0, 1.0, 0.98)
+                rgba(1.0, 1.0, 1.0, 0.68)
             } else {
-                rgba(1.0, 1.0, 1.0, 0.62)
+                rgba(1.0, 1.0, 1.0, 0.46)
             },
         );
         self.hits.push(SettingsHit {
@@ -2117,7 +2105,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     if let Some(win) = c.borrow_mut().as_mut() {
                         if matches!(
                             win.hovered,
-                            Some(SettingsAction::ToggleMaximize | SettingsAction::Close)
+                            Some(
+                                SettingsAction::ToggleMaximize
+                                    | SettingsAction::Close
+                                    | SettingsAction::InfoTip(_)
+                            )
                         ) {
                             win.tooltip_ready = true;
                             show = true;
