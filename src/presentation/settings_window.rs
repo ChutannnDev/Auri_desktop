@@ -966,7 +966,7 @@ impl SettingsWinController {
                         y,
                         cr - 160.0 * s,
                         "Startup",
-                        "Choose whether Auri starts with Windows, or launches automatically whenever Spotify opens or media plays.",
+                        "Controls when Auri launches automatically.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -987,7 +987,7 @@ impl SettingsWinController {
                         y,
                         cr - 120.0 * s,
                         "Expand trigger",
-                        "Choose whether the closed pill expands into the full player on hover or only when clicked.",
+                        "Sets how the closed pill opens.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1008,7 +1008,7 @@ impl SettingsWinController {
                         y,
                         cr - 90.0 * s,
                         "Hide when nothing plays",
-                        "Automatically hides the Dynamic Island when no media is playing.",
+                        "Hides the island when no media plays.",
                     );
                     self.draw_pill_btn(
                         D2D_RECT_F {
@@ -1029,7 +1029,7 @@ impl SettingsWinController {
                         y,
                         cr - 110.0 * s,
                         "Click-through (Ctrl+Alt+L)",
-                        "Lets mouse clicks pass through the island so it never blocks games or apps. Press Ctrl+Alt+L anytime to toggle.",
+                        "Lets mouse clicks pass through the island.",
                     );
                     self.draw_pill_btn(
                         D2D_RECT_F {
@@ -1066,7 +1066,7 @@ impl SettingsWinController {
                         y,
                         cr - 150.0 * s,
                         "Monitor",
-                        "Choose which display monitor the Dynamic Island appears on.",
+                        "Selects which monitor displays the island.",
                     );
                     self.draw_stepper(
                         cr,
@@ -1083,7 +1083,7 @@ impl SettingsWinController {
                         y,
                         cr - 140.0 * s,
                         "Position",
-                        "Dock the island along the top or bottom edge, or switch to Floating to drag it freely anywhere.",
+                        "Changes where the island sits on screen.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1104,7 +1104,7 @@ impl SettingsWinController {
                         cr,
                         y,
                         "Island size",
-                        "Scales the overall size of the Dynamic Island (50% to 250%).",
+                        "Adjusts the overall size of the island.",
                         settings.island_scale_pct,
                         SCALE_MIN_PCT,
                         SCALE_MAX_PCT,
@@ -1121,7 +1121,7 @@ impl SettingsWinController {
                         cr,
                         y,
                         "Opacity",
-                        "Adjusts the transparency of the Dynamic Island background.",
+                        "Adjusts the island background transparency.",
                         settings.opacity_pct,
                         OPACITY_MIN_PCT,
                         OPACITY_MAX_PCT,
@@ -1138,7 +1138,7 @@ impl SettingsWinController {
                         y,
                         cr - 140.0 * s,
                         "Background style",
-                        "Choose the island background: lively Animated aurora, subtle Ambient glow, or clean Solid dark.",
+                        "Changes the island background visual effect.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1159,7 +1159,7 @@ impl SettingsWinController {
                         y,
                         cr - 140.0 * s,
                         "Player layout",
-                        "Choose how the expanded island is arranged: Side by side, Classic stacked, or Lyrics bar.",
+                        "Changes the expanded player arrangement.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1180,7 +1180,7 @@ impl SettingsWinController {
                         y,
                         cr - 140.0 * s,
                         "Closed pill",
-                        "Choose the compact pill style: Lyrics (1 line), Karaoke (active + next preview), or Minimal (title only).",
+                        "Changes the compact pill display style.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1201,7 +1201,7 @@ impl SettingsWinController {
                         y,
                         cr - 100.0 * s,
                         "Accent color",
-                        "Automatically match the current song's album art color, or pick a fixed preset swatch below.",
+                        "Sets the highlight color of the island.",
                     );
                     self.draw_pill_btn(
                         D2D_RECT_F {
@@ -1258,7 +1258,7 @@ impl SettingsWinController {
                         y,
                         cr - 130.0 * s,
                         "Romanization",
-                        "Display original script, Romanized/Pinyin pronunciation, or Both together for JP, KR, and ZH songs.",
+                        "Chooses original, romanized, or both lyrics.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1279,7 +1279,7 @@ impl SettingsWinController {
                         y,
                         cr - 130.0 * s,
                         "Karaoke effect",
-                        "Choose the live highlight animation applied to each word or line as it is sung.",
+                        "Changes the active lyric highlight animation.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1300,7 +1300,7 @@ impl SettingsWinController {
                         cr,
                         y,
                         "Font size",
-                        "Adjusts the text size of lyrics across both the closed pill and expanded island.",
+                        "Adjusts the lyrics text size.",
                         settings.lyrics_font_px,
                         FONT_MIN_PX,
                         FONT_MAX_PX,
@@ -1317,7 +1317,7 @@ impl SettingsWinController {
                         y,
                         cr - 180.0 * s,
                         "Global offset",
-                        "Shifts lyric timing earlier (-) or later (+) for all songs to compensate for Bluetooth or speaker delay.",
+                        "Shifts lyric timing for all songs.",
                     );
                     self.draw_stepper(
                         cr - 48.0 * s,
@@ -1352,7 +1352,7 @@ impl SettingsWinController {
                         y,
                         cr - 180.0 * s,
                         &song_lbl,
-                        "Fine-tunes lyric timing for the currently playing song only, saved per track.",
+                        "Shifts lyric timing for this song only.",
                     );
                     self.draw_stepper(
                         cr - 48.0 * s,
@@ -1387,7 +1387,7 @@ impl SettingsWinController {
                         y,
                         cr - 150.0 * s,
                         "Lyrics source",
-                        "Choose which lyrics provider to use for this song, or keep Auto to pick the most accurate synced source.",
+                        "Selects the lyrics provider for this song.",
                     );
                     self.draw_dropdown_btn(
                         D2D_RECT_F {
@@ -1408,7 +1408,7 @@ impl SettingsWinController {
                         y,
                         cr - 110.0 * s,
                         "Spotify only",
-                        "Tracks only Spotify playback (supports Spicetify bridge for realtime clock & lyrics).",
+                        "Tracks playback from Spotify only.",
                     );
                     self.draw_pill_btn(
                         D2D_RECT_F {
@@ -1433,7 +1433,7 @@ impl SettingsWinController {
                         y,
                         cr - 110.0 * s,
                         "Any media player",
-                        "Tracks any Windows media player (Spotify, YouTube, browser, or local MP3 players) via Windows Media Controls.",
+                        "Tracks playback from any Windows media player.",
                     );
                     self.draw_pill_btn(
                         D2D_RECT_F {
