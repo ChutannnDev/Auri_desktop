@@ -977,11 +977,11 @@ fn has_word_ci(text: &str, word: &str) -> bool {
         .any(|tok| tok.eq_ignore_ascii_case(word))
 }
 
-/// Validates provider-supplied romanization (from AMLL `x-roman` or Kugou KRC) against the
-/// original line. Rejects non-Latin output, truncated/incomplete romaji, abnormally long text
-/// (e.g. translations in the romaji slot), and obvious Japanese kanji misreadings such as
-/// standalone `君` rendered as `kun` instead of `kimi`.
-pub fn validate_provider_romaji(original: &str, romaji: &str, lang: SongLanguage) -> bool {
+/// Validates structural integrity of provider-supplied romanization (AMLL `x-roman` or Kugou KRC).
+/// Rejects non-Latin output, truncated/incomplete romaji, or abnormally long text (e.g. translations
+/// mistakenly stored in the romaji slot). Specific word-level kanji misreadings (e.g. `君` -> `kun`)
+/// are patched in place by `patch_provider_romaji_line` so the rest of the provider's romaji stays intact.
+pub fn validate_provider_romaji(original: &str, romaji: &str, _lang: SongLanguage) -> bool {
     let rom = romaji.trim();
     let orig = original.trim();
     if rom.is_empty() || rom == orig || !is_latin_romanization(rom) {
@@ -1007,23 +1007,113 @@ pub fn validate_provider_romaji(original: &str, romaji: &str, lang: SongLanguage
         }
     }
 
-    if lang == SongLanguage::Ja {
-        if has_standalone_kanji(orig, '君')
-            && has_word_ci(rom, "kun")
-            && !has_word_ci(rom, "kimi")
-        {
-            return false;
-        }
-        if has_standalone_kanji(orig, '私')
-            && has_word_ci(rom, "shi")
-            && !has_word_ci(rom, "watashi")
-            && !has_word_ci(rom, "atashi")
-        {
-            return false;
+    true
+}
+
+/// Replaces whole ASCII word occurrences matching `from_ci` inside `line.romanized_text`
+/// while preserving capitalization and keeping `line.romanized_words` UTF-16 offsets & timings exact.
+fn replace_romaji_word_in_line(line: &mut LyricLine, from_ci: &str, to_lower: &str) {
+    let Some(text) = line.romanized_text.clone() else {
+        return;
+    };
+
+    // Find all whole-word ASCII matches as (byte_start, byte_end, utf16_start, utf16_end)
+    let mut matches: Vec<(usize, usize, u32, u32)> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut utf16_pos = 0u32;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        let ch_u16 = ch.len_utf16() as u32;
+        if ch.is_ascii_alphabetic() {
+            let start_b = i;
+            let start_u16 = utf16_pos;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+                utf16_pos += 1;
+            }
+            let tok = &text[start_b..i];
+            if tok.eq_ignore_ascii_case(from_ci) {
+                matches.push((start_b, i, start_u16, utf16_pos));
+            }
+        } else {
+            i += ch_len;
+            utf16_pos += ch_u16;
         }
     }
 
-    true
+    if matches.is_empty() {
+        return;
+    }
+
+    let mut new_text = text;
+    // Apply from right to left so earlier offsets remain valid
+    for (start_b, end_b, start_u16, end_u16) in matches.into_iter().rev() {
+        let orig_tok = &new_text[start_b..end_b];
+        let replacement = if orig_tok.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            let mut chars = to_lower.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        } else {
+            to_lower.to_string()
+        };
+
+        let old_u16_len = (end_u16 - start_u16) as i32;
+        let new_u16_len = replacement.encode_utf16().count() as i32;
+        let delta = new_u16_len - old_u16_len;
+
+        new_text.replace_range(start_b..end_b, &replacement);
+
+        for w in &mut line.romanized_words {
+            let w_start = w.utf16_start;
+            let w_end = w.utf16_start + w.utf16_len;
+            if w_start >= end_u16 {
+                w.utf16_start = (w_start as i32 + delta).max(0) as u32;
+            } else if w_end > start_u16 {
+                // This word overlaps the replaced token
+                w.utf16_len = (w.utf16_len as i32 + delta).max(0) as u32;
+            }
+        }
+    }
+
+    // Refresh each romanized word's text slice from the patched line
+    let u16_units: Vec<u16> = new_text.encode_utf16().collect();
+    for w in &mut line.romanized_words {
+        let s = (w.utf16_start as usize).min(u16_units.len());
+        let e = ((w.utf16_start + w.utf16_len) as usize).min(u16_units.len());
+        if s <= e {
+            w.text = String::from_utf16_lossy(&u16_units[s..e]);
+        }
+    }
+    line.romanized_text = Some(new_text);
+}
+
+/// Patches known word-level provider romaji misreadings in place (preserving the rest of
+/// the provider's curated romaji and exact per-word karaoke timings).
+pub fn patch_provider_romaji_line(line: &mut LyricLine, lang: SongLanguage) {
+    if lang != SongLanguage::Ja {
+        return;
+    }
+    let Some(rom) = line.romanized_text.as_deref() else {
+        return;
+    };
+    let fix_kun = has_standalone_kanji(&line.text, '君')
+        && has_word_ci(rom, "kun")
+        && !has_word_ci(rom, "kimi");
+    let fix_shi = has_standalone_kanji(&line.text, '私')
+        && has_word_ci(rom, "shi")
+        && !has_word_ci(rom, "watashi")
+        && !has_word_ci(rom, "atashi");
+
+    if fix_kun {
+        replace_romaji_word_in_line(line, "kun", "kimi");
+    }
+    if fix_shi {
+        replace_romaji_word_in_line(line, "shi", "watashi");
+    }
 }
 
 /// The language to romanize one line as. Songs mix languages, and only Han characters are
@@ -1318,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_provider_romaji_accuracy() {
+    fn validates_and_patches_provider_romaji_per_word() {
         // Valid provider romaji passes
         assert!(validate_provider_romaji("君の名は", "kimi no na wa", SongLanguage::Ja));
         assert!(validate_provider_romaji("사랑해요", "saranghaeyo", SongLanguage::Ko));
@@ -1327,9 +1417,42 @@ mod tests {
         assert!(!validate_provider_romaji("보름밤", "啵 楞 半", SongLanguage::Ko));
         // Truncated romaji rejected
         assert!(!validate_provider_romaji("君の名は希望の光だ", "kimi", SongLanguage::Ja));
-        // Japanese standalone 君 misread as "kun" rejected
-        assert!(!validate_provider_romaji("君の名は", "kun no na wa", SongLanguage::Ja));
-        // Multi-kanji compound 君臨 with "kunrin" is allowed
-        assert!(validate_provider_romaji("君臨する", "kunrin suru", SongLanguage::Ja));
+
+        // Per-word patching fixes standalone 君 -> kun without discarding the rest of the line
+        let mut line = LyricLine {
+            start_ms: 0,
+            end_ms: 4000,
+            text: "君の名は".into(),
+            romanized_text: Some("Kun no na wa".into()),
+            words: vec![],
+            romanized_words: vec![
+                LyricWord { text: "Kun".into(), start_ms: 0, end_ms: 1000, utf16_start: 0, utf16_len: 3 },
+                LyricWord { text: "no".into(), start_ms: 1000, end_ms: 2000, utf16_start: 4, utf16_len: 2 },
+                LyricWord { text: "na".into(), start_ms: 2000, end_ms: 3000, utf16_start: 7, utf16_len: 2 },
+                LyricWord { text: "wa".into(), start_ms: 3000, end_ms: 4000, utf16_start: 10, utf16_len: 2 },
+            ],
+            background: None,
+        };
+        patch_provider_romaji_line(&mut line, SongLanguage::Ja);
+        assert_eq!(line.romanized_text.as_deref(), Some("Kimi no na wa"));
+        assert_eq!(line.romanized_words[0].text, "Kimi");
+        assert_eq!((line.romanized_words[0].utf16_start, line.romanized_words[0].utf16_len), (0, 4));
+        assert_eq!(line.romanized_words[1].text, "no");
+        assert_eq!((line.romanized_words[1].utf16_start, line.romanized_words[1].utf16_len), (5, 2));
+        assert_eq!(line.romanized_words[3].text, "wa");
+        assert_eq!((line.romanized_words[3].utf16_start, line.romanized_words[3].utf16_len), (11, 2));
+
+        // Multi-kanji compound 君臨 with "kunrin" is NOT patched
+        let mut compound = LyricLine {
+            start_ms: 0,
+            end_ms: 2000,
+            text: "君臨する".into(),
+            romanized_text: Some("kunrin suru".into()),
+            words: vec![],
+            romanized_words: vec![],
+            background: None,
+        };
+        patch_provider_romaji_line(&mut compound, SongLanguage::Ja);
+        assert_eq!(compound.romanized_text.as_deref(), Some("kunrin suru"));
     }
 }

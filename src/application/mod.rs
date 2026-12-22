@@ -1,7 +1,7 @@
 use crate::domain::lrc::{
     detect_line_language, detect_song_language, estimate_word_timing,
-    map_text_to_syllable_curve, parse_lrc, parse_word_lyrics, split_background,
-    validate_provider_romaji,
+    map_text_to_syllable_curve, parse_lrc, parse_word_lyrics, patch_provider_romaji_line,
+    split_background, validate_provider_romaji,
 };
 use crate::domain::matching::{
     align_lyrics_to_reference, clean_media_metadata, drop_other_versions, has_missing_intro,
@@ -636,6 +636,8 @@ impl<
         {
             line.romanized_text = None;
             line.romanized_words.clear();
+        } else if line.romanized_text.is_some() {
+            patch_provider_romaji_line(line, lang);
         }
         if lang == SongLanguage::Other {
             return;
