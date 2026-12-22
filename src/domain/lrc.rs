@@ -955,6 +955,77 @@ pub fn is_latin_romanization(text: &str) -> bool {
     detect_song_language(text) == SongLanguage::Other
 }
 
+fn is_cjk_phonetic_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F | 0x30A0..=0x30FF | 0xAC00..=0xD7AF | 0x4E00..=0x9FFF | 0x3400..=0x4DBF
+    )
+}
+
+fn has_standalone_kanji(text: &str, target: char) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let is_kanji = |c: char| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3005);
+    chars.iter().enumerate().any(|(i, &c)| {
+        c == target
+            && !(i > 0 && is_kanji(chars[i - 1]))
+            && !(i + 1 < chars.len() && is_kanji(chars[i + 1]))
+    })
+}
+
+fn has_word_ci(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|tok| tok.eq_ignore_ascii_case(word))
+}
+
+/// Validates provider-supplied romanization (from AMLL `x-roman` or Kugou KRC) against the
+/// original line. Rejects non-Latin output, truncated/incomplete romaji, abnormally long text
+/// (e.g. translations in the romaji slot), and obvious Japanese kanji misreadings such as
+/// standalone `君` rendered as `kun` instead of `kimi`.
+pub fn validate_provider_romaji(original: &str, romaji: &str, lang: SongLanguage) -> bool {
+    let rom = romaji.trim();
+    let orig = original.trim();
+    if rom.is_empty() || rom == orig || !is_latin_romanization(rom) {
+        return false;
+    }
+
+    let phonetic_count = orig.chars().filter(|&c| is_cjk_phonetic_char(c)).count();
+    let orig_latin = orig.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let rom_latin = rom.chars().filter(|c| c.is_ascii_alphabetic()).count();
+
+    if rom_latin == 0 {
+        return false;
+    }
+
+    if phonetic_count >= 3 {
+        // Truncated/missing coverage (e.g. Kugou KRC only covering part of a line)
+        if rom_latin < orig_latin + phonetic_count {
+            return false;
+        }
+        // Suspiciously verbose (e.g. an English translation accidentally stored as romaji)
+        if rom_latin > orig_latin + phonetic_count * 7 + 8 {
+            return false;
+        }
+    }
+
+    if lang == SongLanguage::Ja {
+        if has_standalone_kanji(orig, '君')
+            && has_word_ci(rom, "kun")
+            && !has_word_ci(rom, "kimi")
+        {
+            return false;
+        }
+        if has_standalone_kanji(orig, '私')
+            && has_word_ci(rom, "shi")
+            && !has_word_ci(rom, "watashi")
+            && !has_word_ci(rom, "atashi")
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// The language to romanize one line as. Songs mix languages, and only Han characters are
 /// ambiguous: in a Japanese song they are kanji.
 pub fn detect_line_language(text: &str, song: SongLanguage) -> SongLanguage {
@@ -1244,5 +1315,21 @@ mod tests {
         assert_eq!(detect_song_language("사랑해요"), SongLanguage::Ko);
         assert_eq!(detect_song_language("你好世界"), SongLanguage::Zh);
         assert_eq!(detect_song_language("Hello world"), SongLanguage::Other);
+    }
+
+    #[test]
+    fn validates_provider_romaji_accuracy() {
+        // Valid provider romaji passes
+        assert!(validate_provider_romaji("君の名は", "kimi no na wa", SongLanguage::Ja));
+        assert!(validate_provider_romaji("사랑해요", "saranghaeyo", SongLanguage::Ko));
+        assert!(validate_provider_romaji("你好世界", "ni hao shi jie", SongLanguage::Zh));
+        // Non-Latin (Kugou Chinese phonetic for Korean) rejected
+        assert!(!validate_provider_romaji("보름밤", "啵 楞 半", SongLanguage::Ko));
+        // Truncated romaji rejected
+        assert!(!validate_provider_romaji("君の名は希望の光だ", "kimi", SongLanguage::Ja));
+        // Japanese standalone 君 misread as "kun" rejected
+        assert!(!validate_provider_romaji("君の名は", "kun no na wa", SongLanguage::Ja));
+        // Multi-kanji compound 君臨 with "kunrin" is allowed
+        assert!(validate_provider_romaji("君臨する", "kunrin suru", SongLanguage::Ja));
     }
 }

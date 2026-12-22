@@ -729,6 +729,24 @@ pub trait LyricsBridgePort: Send + Sync + 'static {
 
 pub trait RomanizerPort: Send + Sync + 'static {
     fn romanize(&self, text: &str, lang: SongLanguage) -> Option<String>;
+
+    /// Romanizes a sequence of `(text, spaced_before)` pieces while preserving
+    /// cross-syllable context (Korean phonological assimilation, Chinese polyphones).
+    /// Returns `None` if no piece changed.
+    fn romanize_pieces(&self, pieces: &[(&str, bool)], lang: SongLanguage) -> Option<Vec<String>> {
+        let mut any_changed = false;
+        let out = pieces
+            .iter()
+            .map(|(p, _)| match self.romanize(p, lang) {
+                Some(r) => {
+                    any_changed = true;
+                    r
+                }
+                None => p.trim().to_string(),
+            })
+            .collect();
+        any_changed.then_some(out)
+    }
 }
 
 pub trait SettingsPort: Send + Sync + 'static {

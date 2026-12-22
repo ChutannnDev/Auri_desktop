@@ -1,6 +1,7 @@
 use crate::domain::lrc::{
-    detect_line_language, detect_song_language, estimate_word_timing, is_latin_romanization,
+    detect_line_language, detect_song_language, estimate_word_timing,
     map_text_to_syllable_curve, parse_lrc, parse_word_lyrics, split_background,
+    validate_provider_romaji,
 };
 use crate::domain::matching::{
     align_lyrics_to_reference, clean_media_metadata, drop_other_versions, has_missing_intro,
@@ -627,63 +628,68 @@ impl<
     }
 
     fn romanize_line(&self, line: &mut LyricLine, song: SongLanguage) {
+        let lang = detect_line_language(&line.text, song);
         if line
             .romanized_text
             .as_deref()
-            .is_some_and(|r| !is_latin_romanization(r))
+            .is_some_and(|r| !validate_provider_romaji(&line.text, r, lang))
         {
             line.romanized_text = None;
             line.romanized_words.clear();
         }
-        let lang = detect_line_language(&line.text, song);
         if lang == SongLanguage::Other {
             return;
         }
-        // Preserve human-curated x-roman from AMLL TTML; otherwise auto-romanize
+        // Preserve validated provider romaji (AMLL x-roman / Kugou KRC); otherwise auto-romanize
         if line.romanized_text.is_none() {
             // Japanese kanji readings need the whole line, not one syllable at a time.
             if line.words.len() >= 2 && lang != SongLanguage::Ja {
-                let mut any_changed = false;
-                let mut joined = String::new();
-                let mut rwords = Vec::with_capacity(line.words.len());
                 let original: Vec<u16> = line.text.encode_utf16().collect();
-                for w in &line.words {
-                    let piece = match self.romanizer.romanize(&w.text, lang) {
-                        Some(r) => {
-                            any_changed = true;
-                            r
+                let piece_inputs: Vec<(&str, bool)> = line
+                    .words
+                    .iter()
+                    .map(|w| {
+                        let at = w.utf16_start as usize;
+                        let spaced = lang != SongLanguage::Ko
+                            || [at.checked_sub(1), Some(at)]
+                                .into_iter()
+                                .flatten()
+                                .any(|i| original.get(i) == Some(&u16::from(b' ')));
+                        (w.text.as_str(), spaced)
+                    })
+                    .collect();
+
+                if let Some(romanized_pieces) = self.romanizer.romanize_pieces(&piece_inputs, lang) {
+                    let mut joined = String::new();
+                    let mut rwords = Vec::with_capacity(line.words.len());
+                    for ((w, (_, spaced)), piece) in line
+                        .words
+                        .iter()
+                        .zip(&piece_inputs)
+                        .zip(romanized_pieces)
+                    {
+                        let trimmed = piece.trim();
+                        if trimmed.is_empty() {
+                            continue;
                         }
-                        None => w.text.trim().to_string(),
-                    };
-                    let trimmed = piece.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                        if !joined.is_empty() && *spaced {
+                            joined.push(' ');
+                        }
+                        let utf16_start = joined.encode_utf16().count() as u32;
+                        joined.push_str(trimmed);
+                        let utf16_len = trimmed.encode_utf16().count() as u32;
+                        rwords.push(LyricWord {
+                            text: trimmed.to_string(),
+                            start_ms: w.start_ms,
+                            end_ms: w.end_ms,
+                            utf16_start,
+                            utf16_len,
+                        });
                     }
-                    // Korean timing is often per syllable, so only the lyric's own spaces
-                    // separate words. Chinese has none and needs one per syllable.
-                    let at = w.utf16_start as usize;
-                    let spaced = lang != SongLanguage::Ko
-                        || [at.checked_sub(1), Some(at)]
-                            .into_iter()
-                            .flatten()
-                            .any(|i| original.get(i) == Some(&u16::from(b' ')));
-                    if !joined.is_empty() && spaced {
-                        joined.push(' ');
+                    if !joined.is_empty() {
+                        line.romanized_text = Some(joined);
+                        line.romanized_words = rwords;
                     }
-                    let utf16_start = joined.encode_utf16().count() as u32;
-                    joined.push_str(trimmed);
-                    let utf16_len = trimmed.encode_utf16().count() as u32;
-                    rwords.push(LyricWord {
-                        text: trimmed.to_string(),
-                        start_ms: w.start_ms,
-                        end_ms: w.end_ms,
-                        utf16_start,
-                        utf16_len,
-                    });
-                }
-                if any_changed && !joined.is_empty() {
-                    line.romanized_text = Some(joined);
-                    line.romanized_words = rwords;
                 }
             } else if let Some(rom) = self.romanizer.romanize(&line.text, lang) {
                 let rom_words = map_text_to_syllable_curve(
