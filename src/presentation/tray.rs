@@ -179,7 +179,7 @@ impl TrayIcon {
         Self { hwnd, hicon, added }
     }
 
-    pub fn show_context_menu(&self, click_through_active: bool) {
+    pub fn show_context_menu(hwnd: HWND, click_through_active: bool) {
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return;
@@ -206,17 +206,17 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenu(
                 hmenu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 None,
             );
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(hmenu);
         }
     }
