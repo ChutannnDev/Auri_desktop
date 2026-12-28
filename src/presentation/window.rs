@@ -115,7 +115,7 @@ impl Default for SharedBackendState {
 
 struct UiController {
     hwnd: HWND,
-    tray: TrayIcon,
+    _tray: TrayIcon,
     renderer: IslandRenderer,
     shared: Arc<Mutex<SharedBackendState>>,
     settings_shared: Arc<Mutex<SettingsSharedState>>,
@@ -202,7 +202,9 @@ fn frame_timer_ms(is_morphing: bool, is_sliding: bool, is_playing: bool) -> u32 
 
 fn repaint_now(hwnd: HWND) {
     UI_STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
         let Some(ui) = borrow.as_mut() else {
             return;
         };
@@ -455,9 +457,9 @@ fn repaint_now(hwnd: HWND) {
 
 fn open_settings_window_now() {
     let args = UI_STATE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|ui| (ui.hwnd, Arc::clone(&ui.settings_shared)))
+        c.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|ui| (ui.hwnd, Arc::clone(&ui.settings_shared))))
     });
     if let Some((island_hwnd, shared_st)) = args {
         let cbs = SETTINGS_CALLBACKS_FACTORY.with(|f| f.borrow().as_ref().map(|make| make()));
@@ -477,12 +479,15 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
-                UI_STATE.with(|c| {
-                    if let Some(ui) = c.borrow().as_ref() {
-                        let ct = ui.settings_shared.lock().unwrap().click_through;
-                        ui.tray.show_context_menu(ct);
-                    }
+                let ct = UI_STATE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|ui| ui.settings_shared.lock().unwrap().click_through))
                 });
+                if let Some(ct) = ct {
+                    // Release UI_STATE before TrackPopupMenu enters its modal message loop.
+                    TrayIcon::show_context_menu(hwnd, ct);
+                }
             }
             LRESULT(0)
         }
@@ -501,48 +506,77 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
-            UI_STATE.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
-                    ui.dirty = true;
+            // UpdateLayeredWindow / ShowWindow can synchronously dispatch WM_DPICHANGED while
+            // repaint_now holds UI_STATE; defer to WM_APP_WAKE instead of re-entering RefCell.
+            let borrowed = UI_STATE.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(ui) = b.as_mut() {
+                        ui.dirty = true;
+                    }
+                    true
+                } else {
+                    false
                 }
             });
-            repaint_now(hwnd);
+            if borrowed {
+                repaint_now(hwnd);
+            } else {
+                let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
             LRESULT(0)
         }
         WM_APP_WAKE => {
-            UI_STATE.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
-                    ui.dirty = true;
+            let borrowed = UI_STATE.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(ui) = b.as_mut() {
+                        ui.dirty = true;
+                    }
+                    true
+                } else {
+                    false
                 }
             });
-            repaint_now(hwnd);
+            if borrowed {
+                repaint_now(hwnd);
+            } else {
+                let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
             LRESULT(0)
         }
         WM_APP_SETTINGS_CHANGED => {
-            UI_STATE.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
-                    let (src, choices) = {
-                        let sg = ui.settings_shared.lock().unwrap();
-                        (sg.settings.media_source, sg.settings.lyrics_choices.clone())
-                    };
-                    {
-                        let mut backend = ui.shared.lock().unwrap();
-                        backend.media_source = src;
-                        backend.lyrics_choices = choices;
+            let borrowed = UI_STATE.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(ui) = b.as_mut() {
+                        let (src, choices) = {
+                            let sg = ui.settings_shared.lock().unwrap();
+                            (sg.settings.media_source, sg.settings.lyrics_choices.clone())
+                        };
+                        {
+                            let mut backend = ui.shared.lock().unwrap();
+                            backend.media_source = src;
+                            backend.lyrics_choices = choices;
+                        }
+                        ui.dirty = true;
                     }
-                    ui.dirty = true;
+                    true
+                } else {
+                    false
                 }
             });
-            repaint_now(hwnd);
+            if borrowed {
+                repaint_now(hwnd);
+            } else {
+                let _ = PostMessageW(hwnd, WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+            }
             LRESULT(0)
         }
         WM_APP_TOGGLE_CLICK_THROUGH | WM_HOTKEY => {
             if msg == WM_APP_TOGGLE_CLICK_THROUGH || wparam.0 as i32 == HOTKEY_CLICK_THROUGH {
                 let next_ct = UI_STATE.with(|c| {
-                    let mut b = c.borrow_mut();
-                    let Some(ui) = b.as_mut() else {
-                        return false;
+                    let Ok(mut b) = c.try_borrow_mut() else {
+                        return None;
                     };
+                    let ui = b.as_mut()?;
                     let (next, saved_copy) = {
                         let mut sg = ui.settings_shared.lock().unwrap();
                         let next_ct = !sg.settings.click_through;
@@ -556,11 +590,15 @@ unsafe extern "system" fn wnd_proc(
                         ui.hovered_action = None;
                         ui.dirty = true;
                     }
-                    next
+                    Some(next)
                 });
-                set_window_click_through(hwnd, next_ct);
-                invalidate_settings_if_open();
-                repaint_now(hwnd);
+                if let Some(next_ct) = next_ct {
+                    set_window_click_through(hwnd, next_ct);
+                    invalidate_settings_if_open();
+                    repaint_now(hwnd);
+                } else {
+                    let _ = PostMessageW(hwnd, WM_APP_TOGGLE_CLICK_THROUGH, WPARAM(0), LPARAM(0));
+                }
             }
             LRESULT(0)
         }
@@ -571,9 +609,11 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_HOVER_EXPAND => {
                     let _ = KillTimer(hwnd, TIMER_HOVER_EXPAND);
                     UI_STATE.with(|c| {
-                        if let Some(ui) = c.borrow_mut().as_mut() {
-                            ui.is_hovered = true;
-                            ui.dirty = true;
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(ui) = b.as_mut() {
+                                ui.is_hovered = true;
+                                ui.dirty = true;
+                            }
                         }
                     });
                     repaint_now(hwnd);
@@ -582,11 +622,13 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
                     let _ = KillTimer(hwnd, TIMER_TOOLTIP);
                     UI_STATE.with(|c| {
-                        if let Some(ui) = c.borrow_mut().as_mut() {
-                            ui.is_hovered = false;
-                            ui.hovered_action = None;
-                            ui.tooltip_ready = false;
-                            ui.dirty = true;
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(ui) = b.as_mut() {
+                                ui.is_hovered = false;
+                                ui.hovered_action = None;
+                                ui.tooltip_ready = false;
+                                ui.dirty = true;
+                            }
                         }
                     });
                     repaint_now(hwnd);
@@ -595,14 +637,16 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_TOOLTIP);
                     let mut show = false;
                     UI_STATE.with(|c| {
-                        if let Some(ui) = c.borrow_mut().as_mut() {
-                            if ui
-                                .hovered_action
-                                .is_some_and(|a| a != UiAction::SeekBar)
-                            {
-                                ui.tooltip_ready = true;
-                                ui.dirty = true;
-                                show = true;
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(ui) = b.as_mut() {
+                                if ui
+                                    .hovered_action
+                                    .is_some_and(|a| a != UiAction::SeekBar)
+                                {
+                                    ui.tooltip_ready = true;
+                                    ui.dirty = true;
+                                    show = true;
+                                }
                             }
                         }
                     });
@@ -620,7 +664,10 @@ unsafe extern "system" fn wnd_proc(
             let mut need_repaint = false;
 
             UI_STATE.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
+                let Ok(mut b) = c.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ui) = b.as_mut() {
                     if let Some((bar_l, bar_r)) = ui.seeking_bar {
                         let _ = KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
                         let dur_ms = ui
@@ -720,7 +767,10 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             let _ = KillTimer(hwnd, TIMER_HOVER_EXPAND);
             UI_STATE.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
+                let Ok(mut b) = c.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ui) = b.as_mut() {
                     ui.tracking_mouse = false;
                     if ui.drag_pending || ui.drag_active || ui.seeking_bar.is_some() {
                         return;
@@ -751,7 +801,10 @@ unsafe extern "system" fn wnd_proc(
             let mut begin_capture = false;
 
             UI_STATE.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
+                let Ok(mut b) = c.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ui) = b.as_mut() {
                     let _ = KillTimer(hwnd, TIMER_TOOLTIP);
                     ui.tooltip_ready = false;
                     let (pinned, is_floating) = {
@@ -889,7 +942,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             let (had_capture, need_repaint) = UI_STATE.with(|c| {
-                let mut borrow = c.borrow_mut();
+                let Ok(mut borrow) = c.try_borrow_mut() else {
+                    return (false, false);
+                };
                 let Some(ui) = borrow.as_mut() else {
                     return (false, false);
                 };
@@ -939,7 +994,10 @@ unsafe extern "system" fn wnd_proc(
         WM_CAPTURECHANGED => {
             let mut need_repaint = false;
             UI_STATE.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
+                let Ok(mut b) = c.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(ui) = b.as_mut() {
                     if ui.seeking_bar.take().is_some() {
                         if let Some(ms) = ui.seek_preview_ms.take() {
                             {
@@ -1378,7 +1436,7 @@ where
         UI_STATE.with(|c| {
             *c.borrow_mut() = Some(UiController {
                 hwnd,
-                tray,
+                _tray: tray,
                 renderer,
                 shared,
                 settings_shared,
